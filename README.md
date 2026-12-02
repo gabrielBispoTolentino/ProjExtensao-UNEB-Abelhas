@@ -53,7 +53,13 @@ chamava *Abelhas Petterson*.
   faltam enviar à nuvem e as placas conectadas. O botão **Encerrar** da
   notificação fecha o app.
 - Ferramentas da placa por Bluetooth: configurar o Wi-Fi (com lista das redes
-  que a placa enxerga), renomear, mudar o intervalo de registro e reiniciar.
+  que a placa enxerga), renomear, mudar o intervalo de registro, reiniciar e
+  atualizar o firmware.
+- Atualização do firmware pelo Bluetooth: quando há uma versão do firmware
+  mais nova nas Releases, o cartão da placa (conectada e da conta) mostra
+  **Firmware X disponível** com o botão **Atualizar placa**; também pela
+  ferramenta **Atualizar firmware**, no menu. Só os donos da placa atualizam.
+  Ver [Atualizar o firmware](#5-atualizar-o-firmware).
 - Limpar dados deste aparelho e/ou da nuvem, por colmeia e por período (na
   nuvem, só das placas da conta).
 - Atualização automática: ao abrir, o app procura uma versão nova nesta página
@@ -74,6 +80,9 @@ chamava *Abelhas Petterson*.
   boot que terminou antes de alguém acertar o relógio) não são apagados:
   ficam em `sem_hora.txt` no cartão, para recuperação manual.
 - Abre o hotspot **Colmeia-Setup** para configurar o Wi-Fi quando não tem rede.
+- Recebe um firmware novo pelo Bluetooth (do app), confere o MD5 antes de
+  trocar de programa e volta sozinha para o anterior se o novo não iniciar
+  direito. As leituras continuam (no cartão SD) durante a atualização.
 
 ## Estrutura do repositório
 
@@ -240,8 +249,18 @@ queda de energia antes de o celular ou o Wi-Fi acertarem o relógio.
    **ArduinoJson** (7.x) e **NimBLE-Arduino** (2.x).
 3. Abra `firmware/ColmeiaMonitor/ColmeiaMonitor.ino`.
 4. Em **Ferramentas**, escolha a placa **ESP32 Dev Module** e o
-   **Partition Scheme: Huge APP**.
+   **Partition Scheme: Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**.
+   Esse esquema tem duas áreas de programa, que a atualização pelo Bluetooth
+   precisa. (Até o firmware 1.x o esquema era **Huge APP**; ver abaixo.)
 5. Conecte a placa pelo USB e clique em **Carregar**.
+
+Sem a Arduino IDE, dá para gravar o arquivo `ColmeiaMonitor-X.Y.Z-usb.bin`
+das [Releases](https://github.com/gabrielBispoTolentino/ProjExtensao-UNEB-Abelhas/releases)
+no endereço 0x0, por exemplo com o esptool:
+`esptool.py --chip esp32 write_flash 0x0 ColmeiaMonitor-2.0.0-usb.bin`.
+Essa imagem completa apaga as configurações salvas na placa (Wi-Fi, nome e
+intervalo de registro), que depois são refeitas pelo app; os registros no
+cartão SD ficam. Pela Arduino IDE as configurações são mantidas.
 
 ### 4. Primeiro uso
 
@@ -285,6 +304,40 @@ lista. Ele aparece na página do Wi-Fi **Colmeia-Setup** e no Monitor Serial
 O app guarda a placa escolhida e volta a conectar sozinho a cada busca;
 **Esquecer** a remove.
 
+### 5. Atualizar o firmware
+
+Depois da primeira gravação pelo USB, as versões novas do firmware chegam
+pelo app: perto da placa, com o Bluetooth ligado, o cartão dela mostra
+**Firmware X disponível**. Toque em **Atualizar placa** e confirme. O app
+baixa o firmware das Releases e o envia para a placa (alguns minutos; deixe
+o celular perto e o app aberto). A placa confere o arquivo, reinicia com a
+versão nova e o app confirma a versão quando ela volta. Se a conexão cair no
+meio, nada muda na placa; se a versão nova não iniciar direito (travar antes
+de 1 minuto rodando), a placa volta sozinha para a anterior.
+
+**Placas gravadas com o firmware 1.x (esquema Huge APP)** não têm a segunda
+área de programa: o app avisa que elas precisam ser gravadas pelo USB uma
+vez, com o esquema **Minimal SPIFFS** (ver [Gravação do
+firmware](#3-gravação-do-firmware)). Pela Arduino IDE, o Wi-Fi, o nome e o
+intervalo de registro salvos na placa são mantidos; os registros no cartão SD
+também.
+
+**Publicar uma versão do firmware** (quem mantém o repositório):
+
+1. Mude `FIRMWARE_VERSION` no começo do `ColmeiaMonitor.ino` (ex.: `"2.1.0"`)
+   e faça o commit.
+2. Crie e envie a tag com o mesmo número:
+   ```sh
+   git tag firmware-v2.1.0
+   git push origin firmware-v2.1.0
+   ```
+3. O GitHub Actions (`.github/workflows/firmware.yml`) roda os testes do
+   firmware, compila com o núcleo ESP32 e as bibliotecas em versões fixas e
+   publica a versão nas Releases com `ColmeiaMonitor-2.1.0.bin` (o que o app
+   instala) e `ColmeiaMonitor-2.1.0-usb.bin` (para o USB). A versão do
+   firmware nunca vira a "Latest" do repositório, que continua sendo a do
+   app (é a que o atualizador do app consulta).
+
 ## Compilar o app
 
 Requisitos: **Qt 6.11** com os kits *MinGW 64-bit* (Windows) e/ou *Android*,
@@ -311,8 +364,9 @@ Nenhum teste usa o banco real nem o Supabase de verdade.
 - **App** (`app/tests/`, Qt Test): leitura das mensagens da placa, banco
   local, estatísticas, exportação, conta (entrar, criar com código, senha
   esquecida, renovação do token), donos das placas, envio e download com um Supabase falso,
-  recebimento do cartão SD pelo Bluetooth, atualizador, mudança da pasta de
-  dados e todas as telas.
+  recebimento do cartão SD pelo Bluetooth, atualizador, firmware publicado
+  (escolha da versão e download conferido), mudança da pasta de dados e todas
+  as telas.
   ```sh
   cmake -S app/tests -B build-tests -G Ninja -DCMAKE_PREFIX_PATH=C:/Qt/6.11.1/mingw_64 -DBEEDUINO_APP_BUILD_DIR=build
   cmake --build build-tests
@@ -320,8 +374,10 @@ Nenhum teste usa o banco real nem o Supabase de verdade.
   ```
 - **Firmware** (`firmware/tests/`): o `ColmeiaMonitor.ino` de verdade roda no
   PC sobre uma ESP32 simulada (relógio, cartão SD, Wi-Fi, Supabase,
-  Bluetooth e DS3231), com um celular simulado. Precisa do Python e do
-  ArduinoJson da pasta de bibliotecas do Arduino.
+  Bluetooth, DS3231 e a atualização do firmware), com um celular simulado.
+  Roda no Windows e no Linux. Precisa do Python e do ArduinoJson da pasta de
+  bibliotecas do Arduino (no Linux, passe a pasta com
+  `-DARDUINOJSON_DIR=~/Arduino/libraries/ArduinoJson/src`).
   ```sh
   cmake -S firmware/tests -B build-fw -G Ninja
   cmake --build build-fw
@@ -334,7 +390,8 @@ Nenhum teste usa o banco real nem o Supabase de verdade.
   cartão SD, Supabase, Bluetooth, relógio, `setup()` e `loop()`).
 - **App:** a parte em C++ cuida dos dados (`sensormonitor`, `account`,
   `boardowners`, `cloudsync`, `sensorreadingstore`, `outsideweather`, `blesensorclient`,
-  `boardcontrol`, `appupdater`, `androidbackground`, `legacydata`); as telas
+  `boardcontrol`, `firmwarerelease`, `appupdater`, `androidbackground`,
+  `legacydata`); as telas
   ficam nos arquivos `.qml`, com cores e tamanhos centralizados em
   `Theme.qml`.
 - **Comentários** em português: cada arquivo começa explicando o que faz,

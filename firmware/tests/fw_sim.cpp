@@ -46,6 +46,9 @@ struct Phone
     std::vector<int> batches;          // "count" de cada fim de lote recebido
     int done = 0;
     int wifiAnswers = 0;
+    std::vector<std::string> otaStates;   // "state" de cada resposta {"type":"ota"}
+    std::string otaReason;                // "reason" da última
+    std::string status;                   // última resposta {"type":"status"}, inteira
     // Comportamento
     int skipAcks = 0;                  // os próximos N lotes não são confirmados
     int disconnectAfterBatch = -1;     // desconecta ao receber este lote (1 = o primeiro), sem confirmar
@@ -90,6 +93,15 @@ struct Phone
         }
     }
 
+    // Pedaço binário do firmware novo (escrita com resposta, como o app faz).
+    void writeOta(const std::string &bytes)
+    {
+        NimBLECharacteristic *ota = sim::characteristics[BLE_OTA_UUID];
+        NimBLEConnInfo info;
+        ota->value = bytes;
+        ota->callbacks->onWrite(ota, info);
+    }
+
     void onNotify(const uint8_t *data, size_t length)
     {
         if (!connected) return;
@@ -117,6 +129,15 @@ struct Phone
             return;
         }
         const std::string type = doc["type"] | "";
+        if (type == "ota") {
+            otaStates.push_back(doc["state"] | "");
+            otaReason = doc["reason"] | "";
+            return;
+        }
+        if (type == "status") {
+            status = line;
+            return;
+        }
         if (type != "dump") return;
         if (doc["done"] | false) {
             ++done;
@@ -615,6 +636,192 @@ void noRtc(const std::string &dir)
     CHECK(readingSeq == 2, "records as usual");
 }
 
+// ── Atualização do firmware pelo Bluetooth ──────────────────────────────────
+
+// Uma imagem de firmware de mentira: começa com o byte mágico da ESP32 (0xE9).
+std::string fakeImage(size_t size)
+{
+    std::string image(size, '\0');
+    uint32_t x = 2463534242u;
+    for (char &c : image) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; c = char(x); }
+    image[0] = char(0xE9);
+    return image;
+}
+
+std::string otaBeginCommand(const std::string &image, const std::string &md5)
+{
+    return "{\"cmd\":\"otaBegin\",\"size\":" + std::to_string(image.size()) + ",\"md5\":\"" + md5
+           + "\",\"version\":\"9.9.9\"}";
+}
+
+// Manda a imagem em pedaços do MTU, com o loop() rodando entre eles (o
+// celular só manda o próximo depois da resposta da escrita).
+void sendImage(const std::string &image, size_t upTo = std::string::npos, size_t from = 0)
+{
+    const size_t chunk = phone.mtu - 3;
+    const size_t end = std::min(upTo, image.size());
+    for (size_t i = from; i < end; i += chunk) {
+        phone.writeOta(image.substr(i, std::min(chunk, end - i)));
+        loop();
+        phone.poll();
+        sim::nowMs += 8;
+    }
+}
+
+bool lastOtaStateIs(const char *state) { return !phone.otaStates.empty() && phone.otaStates.back() == state; }
+
+// O caminho todo: a placa informa a versão e o espaço, recebe 400 KB, confere
+// o MD5, grava e reinicia. As leituras do meio vão para o SD e o despejo
+// para enquanto isso.
+void otaUpdateSucceeds(const std::string &dir)
+{
+    boot(dir, true);
+    runFor(3 * 60000 + 1000, 50);
+    phone.connect(247);
+    CHECK(runUntilDone(60000), "dump finished");
+
+    phone.send("{\"cmd\":\"status\"}");
+    runFor(200);
+    CHECK(phone.status.find("\"fw\":\"" FIRMWARE_VERSION "\"") != std::string::npos, "status has the version: %s", phone.status.c_str());
+    CHECK(phone.status.find("\"otaMax\":1966080") != std::string::npos, "status has the update area size");
+
+    const std::string image = fakeImage(400 * 1024);
+    phone.send(otaBeginCommand(image, sim::md5Hex(image)));
+    runFor(200);
+    CHECK(lastOtaStateIs("ready"), "ready, got %s", phone.otaStates.empty() ? "nothing" : phone.otaStates.back().c_str());
+    CHECK(sim::connIntervalRequested == 6, "asked for a short connection interval, got %u", sim::connIntervalRequested);
+
+    const uint32_t seqBefore = readingSeq;
+    const int sdBefore = sdRecordLines();
+    // Um pedaço a cada 20 s por 2 min (um celular lento): dois registros no meio.
+    const size_t slice = 244 * 64;
+    size_t sent = 0;
+    for (int i = 0; i < 7; ++i, sent += slice) {
+        sendImage(image, sent + slice, sent);
+        runFor(20000, 50);
+    }
+    CHECK(otaActive, "slow phone: still updating");
+    CHECK(readingSeq == seqBefore + 2, "records go on during the update, seq=%u", readingSeq - seqBefore);
+    CHECK(sdRecordLines() == sdBefore + 2, "kept on the card, lines=%d", sdRecordLines());
+    CHECK(phone.batches.size() == 1, "no dump while updating, batches=%zu", phone.batches.size());
+    sendImage(image, image.size(), sent);
+    int progress = 0;
+    for (const std::string &st : phone.otaStates) progress += st == "progress";
+    CHECK(progress >= 5, "progress reported every 64 KB, got %d", progress);
+
+    phone.send("{\"cmd\":\"otaEnd\"}");
+    bool restarted = false;
+    try {
+        runFor(5000);
+    } catch (const sim::Restart &) {
+        restarted = true;
+    }
+    CHECK(lastOtaStateIs("done"), "done, got %s", phone.otaStates.back().c_str());
+    CHECK(restarted, "restarts into the new firmware");
+    CHECK(sim::flashedImage == image, "image written intact (%zu bytes)", sim::flashedImage.size());
+}
+
+// MD5 errado: a placa recusa a imagem e continua no firmware atual.
+void otaBadChecksumIsRefused(const std::string &dir)
+{
+    boot(dir, true);
+    phone.connect(185);
+    runUntilDone(60000);
+    const std::string image = fakeImage(100 * 1024);
+    phone.send(otaBeginCommand(image, std::string(32, 'a')));
+    runFor(200);
+    sendImage(image);
+    phone.send("{\"cmd\":\"otaEnd\"}");
+    runFor(5000);   // não reinicia (runFor lançaria sim::Restart)
+    CHECK(lastOtaStateIs("failed") && phone.otaReason == "verify", "refused, reason=%s", phone.otaReason.c_str());
+    CHECK(sim::flashedImage.empty(), "nothing flashed");
+    CHECK(!otaActive, "update over");
+}
+
+// A conexão cai no meio: a placa desiste e volta ao normal; dá para
+// recomeçar do zero na próxima conexão.
+void otaDisconnectAborts(const std::string &dir)
+{
+    boot(dir, true);
+    phone.connect(247);
+    runUntilDone(60000);
+    const std::string image = fakeImage(200 * 1024);
+    phone.send(otaBeginCommand(image, sim::md5Hex(image)));
+    runFor(200);
+    sendImage(image, 50 * 1024);
+    phone.disconnect();
+    runFor(500);
+    CHECK(!otaActive, "update dropped on disconnect");
+    CHECK(sim::log.find("[OTA] Atualização cancelada (disconnected)") != std::string::npos, "logged");
+
+    runFor(10 * 60000 + 1000, 50);   // registros sem Wi-Fi: vão para o SD
+    phone.connect(247);
+    CHECK(runUntilDone(60000), "dump works again after the aborted update");
+    phone.otaStates.clear();
+    phone.send(otaBeginCommand(image, sim::md5Hex(image)));
+    runFor(200);
+    CHECK(lastOtaStateIs("ready"), "a new update can start");
+    sendImage(image);
+    phone.send("{\"cmd\":\"otaEnd\"}");
+    try { runFor(5000); } catch (const sim::Restart &) {}
+    CHECK(sim::flashedImage == image, "second try flashed");
+}
+
+// O celular para de mandar pedaços (app fechado com a conexão aberta).
+void otaStalledTimesOut(const std::string &dir)
+{
+    boot(dir, true);
+    phone.connect(247);
+    runUntilDone(60000);
+    const std::string image = fakeImage(100 * 1024);
+    phone.send(otaBeginCommand(image, sim::md5Hex(image)));
+    runFor(200);
+    sendImage(image, 10 * 1024);
+    runFor(25000);
+    CHECK(otaActive, "still waiting after 25 s");
+    runFor(10000);
+    CHECK(!otaActive && phone.otaReason == "timeout", "gave up, reason=%s", phone.otaReason.c_str());
+}
+
+// Placa gravada com "Huge APP": diz que não tem espaço e recusa sem tentar.
+// Imagem maior que a área de atualização também é recusada.
+void otaRefusedWithoutRoom(const std::string &dir)
+{
+    sim::otaPartitionSize = 0;
+    boot(dir, true);
+    phone.connect(247);
+    runUntilDone(60000);
+    phone.send("{\"cmd\":\"status\"}");
+    runFor(200);
+    CHECK(phone.status.find("\"otaMax\":0") != std::string::npos, "no update area: %s", phone.status.c_str());
+    const std::string image = fakeImage(1000);
+    phone.send(otaBeginCommand(image, sim::md5Hex(image)));
+    runFor(200);
+    CHECK(lastOtaStateIs("failed") && phone.otaReason == "no_partition", "reason=%s", phone.otaReason.c_str());
+
+    sim::otaPartitionSize = 1000;
+    const std::string big = fakeImage(1001);
+    phone.send(otaBeginCommand(big, sim::md5Hex(big)));
+    runFor(200);
+    CHECK(phone.otaReason == "too_big", "reason=%s", phone.otaReason.c_str());
+    phone.writeOta("xyz");   // pedaço sem otaBegin: ignorado
+    CHECK(sim::updateWrites == 0, "stray chunk ignored");
+}
+
+// Firmware recém-atualizado: só é confirmado depois de 1 min rodando. Se
+// reiniciasse antes, o bootloader voltaria para o anterior.
+void newFirmwareConfirmedAfterAMinute(const std::string &dir)
+{
+    sim::runningPendingVerify = true;
+    boot(dir, true);
+    CHECK(verifyRollbackLater(), "the core is told to wait");
+    runFor(30000, 50);
+    CHECK(!sim::firmwareMarkedValid, "not confirmed at 30 s");
+    runFor(31000, 50);
+    CHECK(sim::firmwareMarkedValid && !sim::runningPendingVerify, "confirmed after a minute");
+    CHECK(sim::log.find("Firmware novo confirmado") != std::string::npos, "logged");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -646,6 +853,12 @@ int main(int argc, char **argv)
         {"rtc_part2", rtcPart2},
         {"rtc_dead_battery_and_ntp", rtcDeadBatteryAndNtp},
         {"no_rtc", noRtc},
+        {"ota_update_succeeds", otaUpdateSucceeds},
+        {"ota_bad_checksum_is_refused", otaBadChecksumIsRefused},
+        {"ota_disconnect_aborts", otaDisconnectAborts},
+        {"ota_stalled_times_out", otaStalledTimesOut},
+        {"ota_refused_without_room", otaRefusedWithoutRoom},
+        {"new_firmware_confirmed_after_a_minute", newFirmwareConfirmedAfterAMinute},
     };
     const auto it = scenarios.find(name);
     if (it == scenarios.end()) {

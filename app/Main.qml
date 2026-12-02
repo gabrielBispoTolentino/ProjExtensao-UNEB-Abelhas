@@ -56,8 +56,42 @@ Window {
         { page: "wifi",     title: "Configurar Wi-Fi",      detail: "Conectar uma placa à internet" },
         { page: "name",     title: "Nome da placa",         detail: "Renomear uma placa" },
         { page: "interval", title: "Intervalo de registro", detail: "Com que frequência a placa grava" },
-        { page: "restart",  title: "Reiniciar placa",       detail: "Reiniciar uma placa à distância" }
+        { page: "restart",  title: "Reiniciar placa",       detail: "Reiniciar uma placa à distância" },
+        { page: "firmware", title: "Atualizar firmware",
+          detail: window.boardsWithFirmwareUpdate > 0
+                  ? "Firmware " + firmwareRelease.latestVersion + " disponível"
+                  : "Instalar a versão nova do programa da placa" }
     ]
+
+    // Placas da conta, conectadas por Bluetooth, com um firmware mais novo publicado.
+    readonly property int boardsWithFirmwareUpdate: {
+        if (!hasBoardTools)
+            return 0
+        const owned = sensorMonitor.devices
+        let count = 0
+        for (const board of boardControl.devices) {
+            if (board.firmwareUpdate && owned.some(d => d.owned && d.deviceId === board.deviceId))
+                ++count
+        }
+        return count
+    }
+
+    // A placa conectada por Bluetooth com este deviceId (ou null). `boards`
+    // é boardControl.devices, passado para a ligação acompanhar as mudanças.
+    function bleBoardFor(deviceId, boards) {
+        for (const board of boards) {
+            if (board.deviceId === deviceId)
+                return board
+        }
+        return null
+    }
+
+    // "Atualizar placa" no cartão: escolhe a placa e abre a ferramenta, que confirma.
+    function openFirmwareUpdate(key) {
+        if (!boardControl.busy)
+            boardControl.selectDevice(key)
+        openPage("firmware")
+    }
     // Ferramentas de dados: funcionam sem Bluetooth.
     readonly property var dataTools: [
         { page: "export",  title: "Exportar dados",    detail: "Salvar as leituras numa planilha (CSV)" },
@@ -172,6 +206,7 @@ Window {
     Component { id: namePage;     BoardNamePage {} }
     Component { id: restartPage;  RestartBoardPage {} }
     Component { id: intervalPage; RecordIntervalPage {} }
+    Component { id: firmwarePage; FirmwareUpdatePage {} }
     Component {
         id: devicePage
         DevicePage {
@@ -463,6 +498,7 @@ Window {
                                    : window.currentPage === "name" ? namePage
                                    : window.currentPage === "restart" ? restartPage
                                    : window.currentPage === "interval" ? intervalPage
+                                   : window.currentPage === "firmware" ? firmwarePage
                                    : null
                 }
 
@@ -503,6 +539,11 @@ Window {
                         readonly property real ageMs: window.now - Date.parse(modelData.recordedAt)
                         readonly property bool stale: ageMs > window.staleMs
                         readonly property bool hasRange: modelData.tempMin24h !== undefined
+                        // Conectada por Bluetooth e com um firmware mais novo publicado.
+                        readonly property var bleBoard: window.hasBoardTools
+                                                        ? window.bleBoardFor(modelData.deviceId, boardControl.devices)
+                                                        : null
+                        readonly property bool firmwareUpdate: modelData.owned && !!bleBoard && bleBoard.firmwareUpdate
 
                         width: deviceList.width
                         padding: 0
@@ -604,6 +645,27 @@ Window {
                                 current: row.modelData.tempDht
                                 low: row.hasRange ? row.modelData.tempMin24h : 0
                                 high: row.hasRange ? row.modelData.tempMax24h : 0
+                            }
+
+                            // Firmware novo para esta placa (só as da conta podem atualizar).
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.topMargin: 4
+                                visible: row.firmwareUpdate
+                                spacing: 12
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: "Firmware " + firmwareRelease.latestVersion + " disponível"
+                                    color: Theme.ink
+                                    font.pixelSize: Theme.small
+                                    font.bold: true
+                                    wrapMode: Text.WordWrap
+                                }
+                                ActionButton {
+                                    text: "Atualizar placa"
+                                    onClicked: window.openFirmwareUpdate(row.bleBoard.key)
+                                }
                             }
 
                             // Conectada por Bluetooth, mas de outra conta (ou de ninguém).

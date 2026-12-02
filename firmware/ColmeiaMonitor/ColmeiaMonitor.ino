@@ -8,12 +8,20 @@
 // Bluetooth (que guarda os registros e os envia quando tiver internet). A
 // placa também recebe comandos do app pelo BLE (configurar Wi-Fi, nome,
 // intervalo, reiniciar) e abre um hotspot de configuração quando não tem
-// rede.
+// rede. O próprio firmware pode ser atualizado pelo app, por Bluetooth (ver
+// "Atualização do firmware pelo Bluetooth").
 //
 // Para compilar (Arduino IDE, núcleo ESP32 3.3.x):
-//   * Partition Scheme: "Huge APP" (o programa tem ~1,4 MB);
+//   * Partition Scheme: "Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)"
+//     (o programa tem ~1,4 MB, e a atualização pelo Bluetooth precisa de
+//     duas áreas de programa). Até a versão 1.x era "Huge APP", que não tem a
+//     segunda área: uma placa gravada assim precisa ser gravada pelo USB uma
+//     vez com o esquema novo. As configurações (Wi-Fi, nome) são mantidas;
 //   * bibliotecas: DHT sensor library (Adafruit), ArduinoJson 7.x e
 //     NimBLE-Arduino 2.x (h2zero).
+// As versões publicadas são compiladas pelo GitHub (.github/workflows/
+// firmware.yml) ao receber uma tag firmware-vX.Y.Z igual a FIRMWARE_VERSION:
+// o app compara essa versão com a da placa para oferecer a atualização.
 //
 // Opcional: um relógio DS3231 no I2C (SDA 21, SCL 22) guarda a hora com a
 // placa desligada; sem ele, a hora vem do NTP ou do celular a cada boot.
@@ -35,8 +43,18 @@
 // TLS (HTTPS) e a conexão falhava com "SSL - Memory allocation failed".
 #include <NimBLEDevice.h>
 #include <esp_sntp.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
 #include <vector>
 #include <algorithm>
+
+// Versão deste firmware (X.Y.Z). Para publicar uma versão nova: mude o
+// número, faça o commit e crie a tag firmware-vX.Y.Z (ver o README). O app
+// oferece a versão publicada às placas com uma versão mais antiga.
+#define FIRMWARE_VERSION "2.0.0"
+
+// O núcleo do Arduino chama esta função (em C) ao iniciar; ver confirmFirmwareIfHealthy().
+extern "C" bool verifyRollbackLater();
 
 // Um registro (média das leituras do intervalo). boot + seq identificam o
 // registro: o Supabase e o app usam isso para não gravar duas vezes o mesmo
@@ -125,12 +143,27 @@ struct SDBatchInfo {
 //   {"cmd":"interval","minutes":N}          -> {"type":"interval","minutes":N} intervalo de registro
 //   {"cmd":"dump"}                          -> registros do SD em lotes (ver dumpSDStep())
 //   {"cmd":"dumpAck","pos":N}               -> (sem resposta) o app guardou o lote até N
+//   {"cmd":"otaBegin","size":N,"md5":"..","version":".."} -> {"type":"ota","state":"ready"}
+//   {"cmd":"otaEnd"}                        -> {"type":"ota","state":"done"} e reinicia na versão nova
+//   {"cmd":"otaAbort"}                      -> {"type":"ota","state":"failed","reason":"aborted"}
+// (atualização do firmware: ver "Atualização do firmware pelo Bluetooth")
 #define BLE_CMD_MAX_LEN   256  // maior linha de comando aceita
 #define BLE_CMD_QUEUE_LEN 4
 #define WIFI_SCAN_MAX     15   // redes enviadas na resposta do scan
 #define WIFI_PROVISION_TIMEOUT_MS 20000  // prazo para conectar à rede enviada pelo app
 #define BOARD_NAME_MAX    24   // nome da placa (cabe no anúncio BLE junto com as flags)
 #define RESTART_DELAY_MS  500  // dá tempo da resposta do "restart" sair antes de reiniciar
+
+// ── Atualização do firmware pelo Bluetooth ─────────────────────────────────
+// O programa novo chega em pedaços binários nesta característica (escrita com
+// resposta: o celular só manda o próximo pedaço depois que este foi gravado).
+#define BLE_OTA_UUID          "6E400010-B5A3-F393-E0A9-E50E24DCCA9E"
+#define OTA_IDLE_TIMEOUT_MS   30000   // sem nenhum pedaço por este tempo: desiste
+#define OTA_PROGRESS_STEP     65536   // avisa o app a cada 64 KB gravados
+#define OTA_RESTART_DELAY_MS  1500    // a resposta "done" sai antes de reiniciar
+// Firmware novo que roda este tempo sem travar (com o Bluetooth no ar) é
+// confirmado; se reiniciar antes disso, a placa volta para o anterior.
+#define FIRMWARE_CONFIRM_MS   60000
 
 // ── Relógio ────────────────────────────────────────────────────────────────
 // A hora real vem da internet (NTP) quando há Wi-Fi, ou do celular pelo
@@ -192,6 +225,7 @@ unsigned long lastWifiAttempt = 0;
 unsigned long lastSensorRead = 0;
 volatile bool bleConnected = false;
 volatile uint16_t bleMtu = 23;   // MTU da conexão atual (23 até o celular negociar outro)
+volatile uint16_t bleConnHandle = 0;   // conexão atual (para pedir intervalos menores na atualização)
 
 // Despejo do SD pelo Bluetooth (ver dumpSDStep())
 bool dumpWanted = false;        // o celular conectado pediu os registros guardados
@@ -230,6 +264,17 @@ int recordCount = 0;
 unsigned long lastRecordAt = 0;      // início do intervalo de registro atual
 uint16_t recordMinutes = RECORD_MINUTES_DEFAULT; // intervalo de registro (NVS "sys"/"rec_min")
 bool cloudOk = false;                // último envio ao Supabase deu certo
+
+// Atualização do firmware (ver otaBegin / otaEnd). Os pedaços são gravados
+// na tarefa do Bluetooth; o loop() acompanha e responde ao app.
+volatile bool otaActive = false;
+volatile bool otaWriteFailed = false;
+volatile uint32_t otaReceived = 0;
+volatile unsigned long otaLastDataAt = 0;
+uint32_t otaSize = 0;
+uint32_t otaReportedAt = 0;          // otaReceived do último aviso de progresso
+String otaVersion;
+bool firmwareConfirmed = false;
 
 // ── ID do dispositivo (MAC sem ":") ────────────────────────────────────────
 String getDeviceId() {
@@ -884,6 +929,7 @@ bool flushSDStep() {
 class BleServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* s, NimBLEConnInfo& connInfo) override {
     bleMtu = connInfo.getMTU();
+    bleConnHandle = connInfo.getConnHandle();
     bleConnected = true;
     Serial.println("[BLE] Cliente conectado.");
   }
@@ -924,6 +970,25 @@ class BleRxCallbacks : public NimBLECharacteristicCallbacks {
         bleRxOverflow = true; // linha grande demais: ignora até o próximo '\n'
       }
     }
+  }
+};
+
+// Recebe os pedaços do firmware novo e os grava na outra área de programa.
+// Roda na tarefa do Bluetooth: só grava e marca o estado; quem responde ao
+// app é o loop() (notificar daqui travaria a pilha do Bluetooth).
+class BleOtaCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& connInfo) override {
+    if (!otaActive || otaWriteFailed) return;
+    NimBLEAttValue value = c->getValue();
+    size_t len = value.length();
+    if (len == 0) return;
+    if (otaReceived + len > otaSize
+        || Update.write(const_cast<uint8_t*>(value.data()), len) != len) {
+      otaWriteFailed = true;
+      return;
+    }
+    otaReceived = otaReceived + len;
+    otaLastDataAt = millis();
   }
 };
 
@@ -977,6 +1042,13 @@ void setupBLE() {
     NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR
   );
   bleRx->setCallbacks(new BleRxCallbacks());
+
+  // Firmware novo, em pedaços binários (ver "Atualização do firmware")
+  NimBLECharacteristic* bleOta = service->createCharacteristic(
+    BLE_OTA_UUID,
+    NIMBLE_PROPERTY::WRITE
+  );
+  bleOta->setCallbacks(new BleOtaCallbacks());
 
   bleServer->start();
 
@@ -1165,6 +1237,11 @@ void sendWifiStatus() {
   doc["savedSsid"]    = savedSsid;
   doc["cloud"]        = connected && cloudOk; // último envio ao Supabase deu certo
   doc["provisioning"] = provisioning;
+  doc["fw"]           = FIRMWARE_VERSION;
+  // Maior firmware que cabe na área de atualização (0: placa gravada sem
+  // ela, com o esquema de partição antigo; só atualiza pelo USB).
+  const esp_partition_t* otaPartition = esp_ota_get_next_update_partition(nullptr);
+  doc["otaMax"]       = otaPartition ? otaPartition->size : 0;
   if (connected) {
     doc["ssid"] = WiFi.SSID();
     doc["ip"]   = WiFi.localIP().toString();
@@ -1399,6 +1476,150 @@ void requestRestart() {
   restartAt = millis() + RESTART_DELAY_MS; // o loop() reinicia, depois da resposta sair
 }
 
+// ── Atualização do firmware pelo Bluetooth ─────────────────────────────────
+// O app manda {"cmd":"otaBegin"} com o tamanho e o MD5 do programa novo,
+// escreve os pedaços na característica BLE_OTA_UUID e termina com
+// {"cmd":"otaEnd"}. A placa confere o tamanho, o MD5 e a imagem antes de
+// trocar de programa; qualquer falha deixa o programa atual como está. As
+// leituras continuam durante a atualização (vão para o SD, sem envios à
+// nuvem, para sobrar memória e tempo para a gravação).
+// reason/detail: só nas falhas (nullptr / "" nos outros estados).
+void sendOtaState(const char* state, const char* reason, const String& detail) {
+  JsonDocument doc;
+  doc["type"]     = "ota";
+  doc["state"]    = state;
+  doc["received"] = (uint32_t)otaReceived;
+  doc["size"]     = otaSize;
+  if (reason) doc["reason"] = reason;
+  if (detail.length() > 0) doc["detail"] = detail;
+  sendBLEJson(doc);
+}
+
+// Desiste da atualização em andamento (o programa atual continua).
+void abortOta(const char* reason, const String& detail) {
+  if (otaActive) {
+    otaActive = false;
+    Update.abort();
+  }
+  Serial.printf("[OTA] Atualização cancelada (%s) com %u de %u bytes.\n",
+                reason, (unsigned)otaReceived, (unsigned)otaSize);
+  sendOtaState("failed", reason, detail);
+}
+
+void startOta(uint32_t size, const String& md5, const String& version) {
+  if (otaActive) {
+    sendOtaState("failed", "busy", "");
+    return;
+  }
+  otaReceived = 0;
+  otaSize = size;
+  if (size == 0 || md5.length() != 32) {
+    sendOtaState("failed", "invalid", "");
+    return;
+  }
+  const esp_partition_t* partition = esp_ota_get_next_update_partition(nullptr);
+  if (!partition) {
+    sendOtaState("failed", "no_partition", "");   // gravada com "Huge APP": só pelo USB
+    return;
+  }
+  if (size > partition->size) {
+    sendOtaState("failed", "too_big", "");
+    return;
+  }
+  if (!Update.begin(size)) {
+    sendOtaState("failed", "begin", Update.errorString());
+    return;
+  }
+  Update.setMD5(md5.c_str());
+
+  otaVersion = version;
+  otaReportedAt = 0;
+  otaWriteFailed = false;
+  otaLastDataAt = millis();
+  otaActive = true;
+  // O despejo do SD para (os registros continuam no cartão).
+  dumpWanted = false;
+  dumpAwaitingAck = false;
+  // Intervalo de conexão menor (7,5 a 15 ms): a transferência fica bem mais rápida.
+  if (bleServer && bleConnected) {
+    bleServer->updateConnParams(bleConnHandle, 6, 12, 0, 400);
+  }
+  Serial.printf("[OTA] Recebendo o firmware %s (%u bytes)...\n", version.c_str(), (unsigned)size);
+  sendOtaState("ready", nullptr, "");
+}
+
+void finishOta() {
+  if (!otaActive) {
+    sendOtaState("failed", "not_started", "");
+    return;
+  }
+  if (otaWriteFailed) {
+    abortOta("write", Update.errorString());
+    return;
+  }
+  if (otaReceived != otaSize) {
+    abortOta("size", "");
+    return;
+  }
+  otaActive = false;
+  // Confere o MD5 e a imagem e, se estiver tudo certo, marca o programa
+  // novo para o próximo boot.
+  if (!Update.end()) {
+    String detail = Update.errorString();
+    Serial.printf("[OTA] O firmware recebido foi recusado: %s\n", detail.c_str());
+    sendOtaState("failed", "verify", detail);
+    return;
+  }
+  Serial.printf("[OTA] Firmware %s gravado. Reiniciando...\n", otaVersion.c_str());
+  sendOtaState("done", nullptr, "");
+  restartAt = millis() + OTA_RESTART_DELAY_MS;
+}
+
+// Chamado a cada volta do loop(): progresso, conexão caída, tempo esgotado.
+void updateOta() {
+  if (!otaActive) return;
+  if (otaWriteFailed) {
+    abortOta("write", Update.errorString());
+    return;
+  }
+  if (!bleConnected) {
+    abortOta("disconnected", "");
+    return;
+  }
+  // Lê o horário do último pedaço antes do millis(): a tarefa do Bluetooth
+  // pode atualizá-lo no meio, e a conta não pode dar negativa.
+  unsigned long lastData = otaLastDataAt;
+  if ((long)(millis() - lastData) > OTA_IDLE_TIMEOUT_MS) {
+    abortOta("timeout", "");
+    return;
+  }
+  uint32_t received = otaReceived;
+  if (received - otaReportedAt >= OTA_PROGRESS_STEP) {
+    otaReportedAt = received;
+    sendOtaState("progress", nullptr, "");
+  }
+}
+
+// O bootloader só mantém um firmware novo se ele for confirmado; um que
+// reinicia (trava) antes disso volta sozinho para o anterior no boot
+// seguinte. O núcleo do Arduino confirmaria logo ao iniciar: esta função
+// pede para esperar, e a confirmação vem quando o firmware roda há
+// FIRMWARE_CONFIRM_MS com o Bluetooth no ar (para poder ser atualizado de novo).
+extern "C" bool verifyRollbackLater() {
+  return true;
+}
+
+void confirmFirmwareIfHealthy() {
+  if (firmwareConfirmed || millis() < FIRMWARE_CONFIRM_MS || !bleTx) return;
+  firmwareConfirmed = true;
+  esp_ota_img_states_t state;
+  if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK
+      && state == ESP_OTA_IMG_PENDING_VERIFY) {
+    esp_ota_mark_app_valid_cancel_rollback();
+    Serial.println("[OTA] Firmware novo confirmado.");
+  }
+}
+
 // Executa os comandos que chegaram pelo BLE (fora da tarefa do Bluetooth)
 void processBleCommands() {
   if (!bleCmdQueue) return;
@@ -1430,6 +1651,12 @@ void processBleCommands() {
       requestDump();
     } else if (name == "dumpAck") {
       handleDumpAck(cmd["pos"] | (uint32_t)0);
+    } else if (name == "otaBegin") {
+      startOta(cmd["size"] | (uint32_t)0, cmd["md5"] | "", cmd["version"] | "");
+    } else if (name == "otaEnd") {
+      finishOta();
+    } else if (name == "otaAbort") {
+      abortOta("aborted", "");
     } else {
       sendBLEError("Comando desconhecido.");
     }
@@ -1439,6 +1666,7 @@ void processBleCommands() {
 // ── setup() ────────────────────────────────────────────────────────────────
 void setup() {
   Serial.begin(115200);
+  Serial.printf("[Sistema] ColmeiaMonitor %s\n", FIRMWARE_VERSION);
 
   dht.begin();
   setupRTC();
@@ -1531,6 +1759,8 @@ void loop() {
   // Comandos do app via Bluetooth
   processBleCommands();
   updateWifiProvisioning();
+  updateOta();
+  confirmFirmwareIfHealthy();
 
   // Despejo do SD pelo Bluetooth: termina com a conexão; um lote sem
   // confirmação é enviado de novo depois do tempo limite.
@@ -1541,7 +1771,7 @@ void loop() {
     Serial.println("[BLE] O app não confirmou o lote — enviando de novo.");
     dumpAwaitingAck = false;
   }
-  if (dumpWanted && !cloudWorking()) {
+  if (dumpWanted && !cloudWorking() && !otaActive) {
     dumpSDStep();
   }
 
@@ -1611,7 +1841,8 @@ void loop() {
   // Wi-Fi, sem esperar o próximo registro (nem mexer no arquivo enquanto um
   // lote do despejo pelo Bluetooth espera confirmação)
   unsigned long flushWait = lastFlushFailed ? SD_FLUSH_RETRY_MS : SD_FLUSH_INTERVAL_MS;
-  if (wifiOk && pendingSDData && !dumpAwaitingAck && timeIsValid() && millis() - lastFlushAt >= flushWait) {
+  if (wifiOk && pendingSDData && !dumpAwaitingAck && !otaActive && timeIsValid()
+      && millis() - lastFlushAt >= flushWait) {
     lastFlushAt = millis();
     lastFlushFailed = !flushSDStep();
   }
@@ -1623,6 +1854,6 @@ void loop() {
   if (millis() - lastRecordAt >= interval) {
     lastRecordAt += interval;
     if (millis() - lastRecordAt >= interval) lastRecordAt = millis();
-    saveRecord(ts, wifiOk);
+    saveRecord(ts, wifiOk && !otaActive);   // durante a atualização, vai para o SD
   }
 }

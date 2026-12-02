@@ -9,6 +9,7 @@
 #include <QDateTime>
 #include <QJsonDocument>
 #include <QLowEnergyCharacteristic>
+#include <QLowEnergyConnectionParameters>
 #include <QLowEnergyDescriptor>
 #include <QPermissions>
 #include <QStringList>
@@ -23,6 +24,8 @@ namespace {
 const QBluetoothUuid nusServiceUuid(QStringLiteral("6E400001-B5A3-F393-E0A9-E50E24DCCA9E"));
 const QBluetoothUuid nusTxUuid(QStringLiteral("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")); // ESP32 -> app
 const QBluetoothUuid nusRxUuid(QStringLiteral("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")); // app -> ESP32
+// Firmware novo, em pedaços binários (firmware 2.0.0 em diante).
+const QBluetoothUuid otaUuid(QStringLiteral("6E400010-B5A3-F393-E0A9-E50E24DCCA9E"));
 
 constexpr auto deviceNamePrefix = "Colmeia-";
 
@@ -31,6 +34,7 @@ constexpr int rescanDelayMs   = 30000;  // procura placas novas / perdidas de te
 constexpr int maxLineBytes    = 4096;   // proteção contra um fluxo sem '\n' (a lista de redes Wi-Fi tem ~1 KB)
 constexpr int minChunkBytes   = 20;     // carga ATT com o MTU padrão de 23
 constexpr int maxChunkBytes   = 180;
+constexpr int maxFirmwareChunkBytes = 509;   // maior carga de uma escrita com o MTU máximo (512)
 
 // Endereços das placas conectadas direto, separados por vírgula (sync_state).
 constexpr auto directAddressesKey = "ble_direct_addresses";
@@ -131,6 +135,77 @@ void BleSensorClient::pumpWrites(const QString &key)
     it->writing = true;
     it->service->writeCharacteristic(rx, it->writeQueue.takeFirst(),
                                      QLowEnergyService::WriteWithResponse);
+}
+
+// ── Firmware novo para a placa ─────────────────────────────────────────────
+bool BleSensorClient::startFirmwareTransfer(const QString &key, const QByteArray &image)
+{
+    auto it = m_connections.find(key);
+    if (it == m_connections.end() || !it->ready || !it->service || image.isEmpty()
+        || !it->service->characteristic(otaUuid).isValid()) {
+        return false;
+    }
+    it->firmware = image;
+    it->firmwareSent = 0;
+    it->firmwareInFlight = 0;
+#ifdef Q_OS_ANDROID
+    // Intervalo de conexão curto (7,5 a 15 ms): a transferência fica várias
+    // vezes mais rápida. Os outros sistemas não deixam o app pedir isso.
+    QLowEnergyConnectionParameters parameters;
+    parameters.setIntervalRange(7.5, 15);
+    parameters.setLatency(0);
+    parameters.setSupervisionTimeout(4000);
+    it->controller->requestConnectionUpdate(parameters);
+#endif
+    pumpFirmware(key);
+    return true;
+}
+
+void BleSensorClient::cancelFirmwareTransfer(const QString &key)
+{
+    auto it = m_connections.find(key);
+    if (it != m_connections.end()) {
+        // Um pedaço já enviado ainda pode ser confirmado; sem firmware, a
+        // confirmação é ignorada.
+        it->firmware.clear();
+        it->firmwareSent = 0;
+    }
+}
+
+// Um pedaço por vez, cada um com resposta: a placa grava o pedaço na flash
+// antes de confirmar, e o próximo só sai depois disso.
+void BleSensorClient::pumpFirmware(const QString &key)
+{
+    auto it = m_connections.find(key);
+    if (it == m_connections.end() || it->firmware.isEmpty() || it->firmwareInFlight > 0 || !it->service) {
+        return;
+    }
+    if (it->firmwareSent >= it->firmware.size()) {
+        it->firmware.clear();
+        emit firmwareTransferFinished(key, true);
+        return;
+    }
+    const QLowEnergyCharacteristic characteristic = it->service->characteristic(otaUuid);
+    if (!characteristic.isValid()) {
+        failFirmwareTransfer(key);
+        return;
+    }
+    const int chunkSize = qBound(minChunkBytes, it->controller->mtu() - 3, maxFirmwareChunkBytes);
+    const QByteArray chunk = it->firmware.mid(it->firmwareSent, chunkSize);
+    it->firmwareInFlight = chunk.size();
+    it->service->writeCharacteristic(characteristic, chunk, QLowEnergyService::WriteWithResponse);
+}
+
+void BleSensorClient::failFirmwareTransfer(const QString &key)
+{
+    auto it = m_connections.find(key);
+    if (it == m_connections.end() || it->firmware.isEmpty()) {
+        return;
+    }
+    it->firmware.clear();
+    it->firmwareSent = 0;
+    it->firmwareInFlight = 0;
+    emit firmwareTransferFinished(key, false);
 }
 
 // ── Conexão direta pelo endereço ───────────────────────────────────────────
@@ -543,9 +618,23 @@ void BleSensorClient::setupService(const QString &key)
     connect(service, &QLowEnergyService::characteristicWritten, this,
             [this, key](const QLowEnergyCharacteristic &characteristic, const QByteArray &) {
         auto it = m_connections.find(key);
-        if (it != m_connections.end() && characteristic.uuid() == nusRxUuid) {
+        if (it == m_connections.end()) {
+            return;
+        }
+        if (characteristic.uuid() == nusRxUuid) {
             it->writing = false;
             pumpWrites(key);
+        } else if (characteristic.uuid() == otaUuid) {
+            const qint64 written = it->firmwareInFlight;
+            it->firmwareInFlight = 0;
+            if (it->firmware.isEmpty()) {
+                return;   // transferência cancelada
+            }
+            it->firmwareSent += written;
+            const qint64 sent = it->firmwareSent;
+            const qint64 total = it->firmware.size();
+            emit firmwareTransferProgress(key, sent, total);
+            pumpFirmware(key);   // o emit pode ter cancelado: pumpFirmware confere de novo
         }
     });
 
@@ -553,6 +642,13 @@ void BleSensorClient::setupService(const QString &key)
             [this, key](QLowEnergyService::ServiceError error) {
         auto it = m_connections.find(key);
         if (it == m_connections.end() || error != QLowEnergyService::CharacteristicWriteError) {
+            return;
+        }
+        // O erro não diz qual escrita falhou: com um pedaço do firmware no
+        // ar, é ele (os comandos ficam parados durante a atualização).
+        if (it->firmwareInFlight > 0) {
+            setStatus(QStringLiteral("BLE: failed to send firmware to %1").arg(it->info.name()));
+            failFirmwareTransfer(key);
             return;
         }
         // Descarta o resto do comando; o tempo limite de quem pediu avisa a falha.
@@ -616,6 +712,7 @@ void BleSensorClient::dropConnection(const QString &key)
 
     QLowEnergyController *controller = it->controller;
     const bool wasReady = it->ready;
+    const bool wasSendingFirmware = !it->firmware.isEmpty();
     m_connections.erase(it);
 
     controller->disconnect(this);
@@ -626,6 +723,9 @@ void BleSensorClient::dropConnection(const QString &key)
     controller->deleteLater();   // apaga também o serviço (objeto filho)
 
     updateConnectedStatus();
+    if (wasSendingFirmware) {
+        emit firmwareTransferFinished(key, false);
+    }
     if (wasReady) {
         emit devicesChanged();
     }

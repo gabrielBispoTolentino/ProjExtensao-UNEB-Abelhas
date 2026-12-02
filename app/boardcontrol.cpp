@@ -3,10 +3,12 @@
 #include "boardcontrol.h"
 
 #include "blesensorclient.h"
+#include "firmwarerelease.h"
 
 #include <QJsonArray>
 
 #include <algorithm>
+#include <utility>
 
 namespace {
 
@@ -29,6 +31,15 @@ constexpr int maxNameBytes = 24;  // mesmo limite do firmware (cabe na resposta 
 // aparelhos por perto: a lista na tela muda no máximo uma vez por segundo.
 constexpr int nearbyRefreshMs = 1000;
 
+// Atualização do firmware. A placa responde ao otaBegin na hora; o envio
+// pode levar minutos, então o limite vale para cada pedaço (sem nenhuma
+// confirmação nesse tempo, a conexão travou). Conferir o MD5 e a imagem leva
+// alguns segundos; depois do "done", a placa reinicia em 1,5 s.
+constexpr int otaStartTimeoutMs  = 20000;
+constexpr int otaStallTimeoutMs  = 40000;
+constexpr int otaVerifyTimeoutMs = 30000;
+constexpr int otaRestartWaitMs   = 15000;
+
 QJsonObject command(const QString &name)
 {
     return QJsonObject{{QStringLiteral("cmd"), name}};
@@ -46,12 +57,17 @@ int signalBand(int rssi)
 
 } // namespace
 
-BoardControl::BoardControl(BleSensorClient *bleClient, QObject *parent)
+BoardControl::BoardControl(BleSensorClient *bleClient, FirmwareRelease *firmware, QObject *parent)
     : QObject(parent)
     , m_ble(bleClient)
+    , m_firmware(firmware)
 {
     m_timeout.setSingleShot(true);
     connect(&m_timeout, &QTimer::timeout, this, [this]() {
+        if (m_operation == Operation::Firmware) {
+            handleFirmwareTimeout();
+            return;
+        }
         finishOperation();
         setMessage(QStringLiteral("A placa não respondeu. Verifique se ela está por perto e tente de novo."), true);
     });
@@ -72,6 +88,18 @@ BoardControl::BoardControl(BleSensorClient *bleClient, QObject *parent)
     };
     connect(m_ble, &BleSensorClient::nearbyDevicesChanged, this, refreshNearby);
     connect(m_ble, &BleSensorClient::devicesChanged, this, refreshNearby);   // "conectada" na lista
+
+    connect(m_ble, &BleSensorClient::firmwareTransferProgress, this, &BoardControl::onFirmwareTransferProgress);
+    connect(m_ble, &BleSensorClient::firmwareTransferFinished, this, &BoardControl::onFirmwareTransferFinished);
+    connect(m_firmware, &FirmwareRelease::imageReady, this, &BoardControl::onFirmwareImageReady);
+    connect(m_firmware, &FirmwareRelease::downloadFailed, this, &BoardControl::onFirmwareDownloadFailed);
+    // Uma versão nova publicada muda o aviso de cada placa.
+    connect(m_firmware, &FirmwareRelease::changed, this, &BoardControl::devicesChanged);
+}
+
+void BoardControl::setOwnerCheck(std::function<bool(const QString &)> isOwner)
+{
+    m_isOwner = std::move(isOwner);
 }
 
 QVariantList BoardControl::devices() const
@@ -126,6 +154,19 @@ bool BoardControl::restarting() const
 bool BoardControl::savingInterval() const
 {
     return m_operation == Operation::Interval;
+}
+
+bool BoardControl::updatingFirmware() const
+{
+    return m_operation == Operation::Firmware;
+}
+
+// Depois do "done" a placa já trocou de programa; antes do envio terminar
+// ainda dá para desistir sem mudar nada.
+bool BoardControl::canCancelFirmware() const
+{
+    return m_firmwareStage == QLatin1String("downloading") || m_firmwareStage == QLatin1String("starting")
+           || m_firmwareStage == QLatin1String("sending");
 }
 
 QString BoardControl::message() const
@@ -222,7 +263,8 @@ void BoardControl::forgetAddress(const QString &address)
 
 void BoardControl::selectDevice(const QString &key)
 {
-    if (key == m_selectedKey) {
+    // Durante a atualização do firmware, a placa escolhida não muda.
+    if (key == m_selectedKey || m_operation == Operation::Firmware) {
         return;
     }
 
@@ -349,12 +391,22 @@ void BoardControl::onBleDevicesChanged()
 
     if (!m_selectedKey.isEmpty() && !ready.contains(m_selectedKey)) {
         const Operation interrupted = m_operation;
+        const QString firmwareStage = m_firmwareStage;
+        const QString firmwareVersion = m_firmwareVersion;
         finishOperation();
         m_selectedKey.clear();
         m_networks.clear();
         emit networksChanged();
 
-        if (interrupted == Operation::Restart) {
+        if (interrupted == Operation::Firmware && firmwareStage == QLatin1String("restarting")) {
+            // Desconectou para reiniciar com o firmware novo: o esperado.
+            setMessage(QStringLiteral("A placa está reiniciando com o firmware %1. Ela volta a se "
+                                      "conectar em alguns segundos.").arg(firmwareVersion));
+            QTimer::singleShot(rescanAfterRestartMs, m_ble, &BleSensorClient::scanNow);
+        } else if (interrupted == Operation::Firmware) {
+            setMessage(QStringLiteral("A conexão Bluetooth caiu durante a atualização. A placa continua "
+                                      "com o firmware anterior; aproxime o celular dela e tente de novo."), true);
+        } else if (interrupted == Operation::Restart) {
             // A placa reiniciou antes da resposta chegar: também é sucesso.
             setMessage(QStringLiteral("A placa está reiniciando. Ela volta a se conectar em alguns segundos."));
             QTimer::singleShot(rescanAfterRestartMs, m_ble, &BleSensorClient::scanNow);
@@ -426,7 +478,15 @@ void BoardControl::onControlMessage(const QString &key, const QJsonObject &messa
         status.savedSsid = message.value(QStringLiteral("savedSsid")).toString();
         status.cloud     = message.value(QStringLiteral("cloud")).toBool();
         status.interval  = message.value(QStringLiteral("interval")).toInt();
+        status.firmware  = message.value(QStringLiteral("fw")).toString();
+        status.otaMax    = message.value(QStringLiteral("otaMax")).toInteger();
+        checkUpdatedFirmware(status);
         emit devicesChanged();
+        return;
+    }
+
+    if (type == QLatin1String("ota")) {
+        handleOtaReply(key, message);
         return;
     }
 
@@ -563,6 +623,14 @@ QVariantMap BoardControl::deviceEntry(const QString &key, const QString &bleName
     entry.insert(QStringLiteral("savedSsid"),   status.savedSsid);
     entry.insert(QStringLiteral("cloud"),       status.cloud);
     entry.insert(QStringLiteral("interval"),    status.interval);
+    // Firmware: a versão da placa e se há uma mais nova publicada. Uma placa
+    // sem área de atualização (gravada com o esquema antigo, ou firmware
+    // anterior à 2.0.0) só atualiza pelo USB.
+    const bool newer = status.known && m_firmware->isNewerThan(status.firmware);
+    entry.insert(QStringLiteral("firmware"),         status.firmware);
+    entry.insert(QStringLiteral("latestFirmware"),   m_firmware->latestVersion());
+    entry.insert(QStringLiteral("firmwareUpdate"),   newer && status.otaMax > 0);
+    entry.insert(QStringLiteral("firmwareNeedsUsb"), newer && status.otaMax <= 0);
     entry.insert(QStringLiteral("selected"),    key == m_selectedKey);
     return entry;
 }
@@ -589,6 +657,13 @@ void BoardControl::finishOperation()
     if (m_operation == Operation::None) {
         return;
     }
+    if (m_operation == Operation::Firmware) {
+        m_ble->cancelFirmwareTransfer(m_firmwareKey);
+        m_firmwareKey.clear();
+        m_firmwareProgress = 0.0;
+        m_firmwareStage.clear();
+        emit firmwareChanged();
+    }
     m_operation = Operation::None;
     emit busyChanged();
 }
@@ -601,4 +676,257 @@ void BoardControl::setMessage(const QString &message, bool isError)
     m_message        = message;
     m_messageIsError = isError;
     emit messageChanged();
+}
+
+// ── Atualização do firmware ────────────────────────────────────────────────
+bool BoardControl::isOwner(const QString &deviceId) const
+{
+    return !deviceId.isEmpty() && m_isOwner && m_isOwner(deviceId);
+}
+
+void BoardControl::updateFirmware()
+{
+    if (busy()) {
+        return;
+    }
+    if (m_selectedKey.isEmpty() || !m_ble->readyDevices().contains(m_selectedKey)) {
+        setMessage(QStringLiteral("Conecte-se a uma placa por Bluetooth primeiro."), true);
+        return;
+    }
+    const BoardStatus status = m_status.value(m_selectedKey);
+    if (!status.known) {
+        send(command(QStringLiteral("status")));
+        setMessage(QStringLiteral("A placa ainda não informou a versão dela. Espere alguns segundos e "
+                                  "tente de novo."), true);
+        return;
+    }
+    if (!isOwner(status.deviceId)) {
+        setMessage(QStringLiteral("Só os donos da placa podem atualizar o firmware. Adicione a placa à "
+                                  "sua conta primeiro."), true);
+        return;
+    }
+    if (m_firmware->latestVersion().isEmpty()) {
+        m_firmware->check();
+        setMessage(QStringLiteral("Procurando o firmware mais recente... Tente de novo em alguns segundos."), true);
+        return;
+    }
+    if (!m_firmware->isNewerThan(status.firmware)) {
+        setMessage(QStringLiteral("A placa já está com o firmware mais recente (%1).").arg(status.firmware));
+        return;
+    }
+    if (status.otaMax <= 0) {
+        setMessage(QStringLiteral("Esta placa precisa ser gravada pelo USB uma vez (veja \"Atualizar o "
+                                  "firmware\" no README). Depois disso, as próximas versões chegam pelo app."),
+                   true);
+        return;
+    }
+
+    m_firmwareKey = m_selectedKey;
+    m_firmwareVersion = m_firmware->latestVersion();
+    m_firmwareProgress = 0.0;
+    m_operation = Operation::Firmware;
+    emit busyChanged();
+    setFirmwareStage(QStringLiteral("downloading"));
+    setMessage(QStringLiteral("Baixando o firmware %1...").arg(m_firmwareVersion));
+    m_firmware->download();   // onFirmwareImageReady / onFirmwareDownloadFailed
+}
+
+void BoardControl::cancelFirmwareUpdate()
+{
+    if (m_operation != Operation::Firmware || !canCancelFirmware()) {
+        return;
+    }
+    const bool boardStarted = m_firmwareStage != QLatin1String("downloading");
+    if (!boardStarted) {
+        m_firmware->cancelDownload();
+    } else {
+        m_ble->sendCommand(m_firmwareKey, command(QStringLiteral("otaAbort")));
+    }
+    finishOperation();
+    setMessage(QStringLiteral("Atualização cancelada. A placa continua com o firmware anterior."));
+}
+
+void BoardControl::setFirmwareStage(const QString &stage)
+{
+    m_firmwareStage = stage;
+    emit firmwareChanged();
+}
+
+// tellBoard: a placa já começou a receber; avisa para ela descartar o que chegou.
+void BoardControl::failFirmware(const QString &message, bool tellBoard)
+{
+    if (tellBoard && !m_firmwareKey.isEmpty()) {
+        m_ble->cancelFirmwareTransfer(m_firmwareKey);
+        m_ble->sendCommand(m_firmwareKey, command(QStringLiteral("otaAbort")));
+    }
+    finishOperation();
+    setMessage(message, true);
+}
+
+void BoardControl::onFirmwareImageReady()
+{
+    if (m_operation != Operation::Firmware || m_firmwareStage != QLatin1String("downloading")) {
+        return;
+    }
+    // A versão publicada mudou enquanto baixava: instala a que foi baixada.
+    m_firmwareVersion = m_firmware->imageVersion();
+    const QByteArray image = m_firmware->image();
+    const BoardStatus status = m_status.value(m_firmwareKey);
+    if (image.size() > status.otaMax) {
+        failFirmware(QStringLiteral("O firmware %1 (%2 KB) não cabe na área de atualização da placa (%3 KB). "
+                                    "Grave-o pelo USB.")
+                         .arg(m_firmwareVersion).arg(image.size() / 1024).arg(status.otaMax / 1024), false);
+        return;
+    }
+
+    QJsonObject begin = command(QStringLiteral("otaBegin"));
+    begin.insert(QStringLiteral("size"),    qint64(image.size()));
+    begin.insert(QStringLiteral("md5"),     QString::fromLatin1(m_firmware->imageMd5Hex()));
+    begin.insert(QStringLiteral("version"), m_firmwareVersion);
+    if (!m_ble->sendCommand(m_firmwareKey, begin)) {
+        failFirmware(QStringLiteral("A placa se desconectou. Aproxime-a e tente de novo."), false);
+        return;
+    }
+    setFirmwareStage(QStringLiteral("starting"));
+    setMessage(QStringLiteral("Preparando a placa para receber o firmware %1...").arg(m_firmwareVersion));
+    m_timeout.start(otaStartTimeoutMs);
+}
+
+void BoardControl::onFirmwareDownloadFailed(const QString &message)
+{
+    if (m_operation == Operation::Firmware && m_firmwareStage == QLatin1String("downloading")) {
+        failFirmware(message, false);
+    }
+}
+
+void BoardControl::onFirmwareTransferProgress(const QString &key, qint64 sent, qint64 total)
+{
+    if (m_operation != Operation::Firmware || key != m_firmwareKey || total <= 0) {
+        return;
+    }
+    m_timeout.start(otaStallTimeoutMs);   // a conexão segue andando
+    const double progress = double(sent) / double(total);
+    // Uma atualização da tela a cada 0,5 %, não a cada pedaço.
+    if (progress - m_firmwareProgress >= 0.005 || sent == total) {
+        m_firmwareProgress = progress;
+        emit firmwareChanged();
+    }
+}
+
+void BoardControl::onFirmwareTransferFinished(const QString &key, bool ok)
+{
+    if (m_operation != Operation::Firmware || key != m_firmwareKey
+        || m_firmwareStage != QLatin1String("sending")) {
+        return;
+    }
+    if (!ok) {
+        // Conexão caída: onBleDevicesChanged avisa (a placa desiste sozinha).
+        if (m_ble->readyDevices().contains(key)) {
+            failFirmware(QStringLiteral("O envio do firmware falhou. A placa continua com o firmware "
+                                        "anterior; tente de novo."), true);
+        }
+        return;
+    }
+    if (!m_ble->sendCommand(key, command(QStringLiteral("otaEnd")))) {
+        failFirmware(QStringLiteral("A placa se desconectou. Aproxime-a e tente de novo."), false);
+        return;
+    }
+    setFirmwareStage(QStringLiteral("verifying"));
+    setMessage(QStringLiteral("A placa está conferindo o firmware recebido..."));
+    m_timeout.start(otaVerifyTimeoutMs);
+}
+
+void BoardControl::handleOtaReply(const QString &key, const QJsonObject &message)
+{
+    if (m_operation != Operation::Firmware || key != m_firmwareKey) {
+        return;
+    }
+    const QString state = message.value(QStringLiteral("state")).toString();
+
+    if (state == QLatin1String("ready") && m_firmwareStage == QLatin1String("starting")) {
+        if (!m_ble->startFirmwareTransfer(key, m_firmware->image())) {
+            failFirmware(QStringLiteral("Esta placa não aceita atualização pelo Bluetooth. Grave o firmware "
+                                        "pelo USB."), true);
+            return;
+        }
+        setFirmwareStage(QStringLiteral("sending"));
+        setMessage(QStringLiteral("Enviando o firmware %1. Mantenha o celular perto da placa e o app "
+                                  "aberto; leva alguns minutos.").arg(m_firmwareVersion));
+        m_timeout.start(otaStallTimeoutMs);
+    } else if (state == QLatin1String("done") && m_firmwareStage == QLatin1String("verifying")) {
+        // Gravado e conferido: a placa reinicia em seguida. A versão que ela
+        // informar ao voltar confirma a troca.
+        m_awaitDeviceId = m_status.value(key).deviceId;
+        m_awaitVersion = m_firmwareVersion;
+        setFirmwareStage(QStringLiteral("restarting"));
+        setMessage(QStringLiteral("Firmware %1 gravado. A placa está reiniciando...").arg(m_firmwareVersion));
+        m_timeout.start(otaRestartWaitMs);
+    } else if (state == QLatin1String("failed")) {
+        const QString reason = message.value(QStringLiteral("reason")).toString();
+        const QString detail = message.value(QStringLiteral("detail")).toString();
+        QString text;
+        if (reason == QLatin1String("no_partition")) {
+            text = QStringLiteral("Esta placa precisa ser gravada pelo USB uma vez (veja \"Atualizar o "
+                                  "firmware\" no README). Depois disso, as próximas versões chegam pelo app.");
+        } else if (reason == QLatin1String("too_big")) {
+            text = QStringLiteral("O firmware novo não cabe na área de atualização da placa. Grave-o pelo USB.");
+        } else if (reason == QLatin1String("busy")) {
+            text = QStringLiteral("A placa já está recebendo uma atualização. Espere um minuto e tente de novo.");
+        } else if (reason == QLatin1String("verify")) {
+            text = QStringLiteral("A placa recusou o firmware recebido (não conferiu%1). Ela continua com o "
+                                  "firmware anterior; tente de novo.")
+                       .arg(detail.isEmpty() ? QString() : QString(QStringLiteral(": ") + detail));
+        } else if (reason == QLatin1String("write") || reason == QLatin1String("begin")) {
+            text = QStringLiteral("A placa não conseguiu gravar o firmware%1. Ela continua com o firmware "
+                                  "anterior.")
+                       .arg(detail.isEmpty() ? QString() : QString(QStringLiteral(" (") + detail + QLatin1Char(')')));
+        } else {
+            text = QStringLiteral("A atualização foi interrompida. A placa continua com o firmware anterior; "
+                                  "tente de novo.");
+        }
+        // A placa já descartou o que recebeu: não precisa de otaAbort.
+        m_ble->cancelFirmwareTransfer(key);
+        failFirmware(text, false);
+    }
+}
+
+void BoardControl::handleFirmwareTimeout()
+{
+    if (m_firmwareStage == QLatin1String("restarting")) {
+        // A placa demorou a desconectar; a troca já foi feita.
+        const QString version = m_firmwareVersion;
+        finishOperation();
+        setMessage(QStringLiteral("A placa está reiniciando com o firmware %1. Ela volta a se conectar em "
+                                  "alguns segundos.").arg(version));
+        QTimer::singleShot(rescanAfterRestartMs, m_ble, &BleSensorClient::scanNow);
+        return;
+    }
+    failFirmware(QStringLiteral("A placa parou de responder durante a atualização. Ela continua com o "
+                                "firmware anterior; aproxime o celular dela e tente de novo."),
+                 m_firmwareStage != QLatin1String("downloading"));
+}
+
+// A placa atualizada voltou: a versão informada diz se o firmware novo
+// pegou ou se a placa voltou para o anterior (o novo não iniciou direito).
+void BoardControl::checkUpdatedFirmware(const BoardStatus &status)
+{
+    if (m_awaitDeviceId.isEmpty() || status.deviceId != m_awaitDeviceId) {
+        return;
+    }
+    const QString expected = m_awaitVersion;
+    m_awaitDeviceId.clear();
+    m_awaitVersion.clear();
+    if (busy()) {
+        return;
+    }
+    const QString name = status.name.isEmpty() ? status.deviceId : status.name;
+    if (status.firmware == expected) {
+        setMessage(QStringLiteral("Pronto: \"%1\" está com o firmware %2.").arg(name, expected));
+    } else {
+        setMessage(QStringLiteral("\"%1\" voltou para o firmware %2: a versão %3 não iniciou direito na placa. "
+                                  "Avise quem cuida do firmware.")
+                       .arg(name, status.firmware.isEmpty() ? QStringLiteral("anterior") : status.firmware,
+                            expected),
+                   true);
+    }
 }

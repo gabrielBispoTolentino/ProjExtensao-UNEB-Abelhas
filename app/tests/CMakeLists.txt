@@ -42,6 +42,8 @@ add_library(beeduino_core STATIC
     ${APP_DIR}/appupdater.h
     ${APP_DIR}/cloudsync.h
     ${FAKE_CLOUD_DIR}/cloudsync.cpp
+    ${APP_DIR}/firmwarerelease.cpp
+    ${APP_DIR}/firmwarerelease.h
     ${APP_DIR}/legacydata.cpp
     ${APP_DIR}/legacydata.h
     ${APP_DIR}/outsideweather.cpp
@@ -82,6 +84,7 @@ beeduino_test(tst_cloudsync)
 beeduino_test(tst_account)
 beeduino_test(tst_monitor)
 beeduino_test(tst_updater)
+beeduino_test(tst_firmwarerelease)
 beeduino_test(tst_legacydata)
 beeduino_test(tst_qml Qt6::Quick Qt6::QuickControls2 Qt6::Svg)
 target_compile_definitions(tst_qml PRIVATE BEEDUINO_APP_BUILD_DIR="${BEEDUINO_APP_BUILD_DIR}")

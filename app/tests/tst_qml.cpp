@@ -7,6 +7,7 @@
 // uma pasta temporária sem a linha "prefer" do qmldir.
 
 #include "appupdater.h"
+#include "firmwarerelease.h"
 #include "sensormonitor.h"
 #include "testutil.h"
 
@@ -91,6 +92,7 @@ private slots:
                                                                    secsAgo(48 * 3600 - i * 1800))));
         }
         AppUpdater updater;
+        FirmwareRelease firmwareRelease;   // sem start(): nada de rede
 
         QQmlApplicationEngine engine;
         QObject::connect(&engine, &QQmlEngine::warnings, this, [this](const QList<QQmlError> &warnings) {
@@ -103,6 +105,7 @@ private slots:
         engine.rootContext()->setContextProperty("boardControl", static_cast<QObject *>(nullptr));
         engine.rootContext()->setContextProperty("outsideWeather", monitor.outsideWeather());
         engine.rootContext()->setContextProperty("appUpdater", &updater);
+        engine.rootContext()->setContextProperty("firmwareRelease", &firmwareRelease);
         engine.loadFromModule("BeeDuino", "Main");
         QVERIFY2(!engine.rootObjects().isEmpty(), qPrintable(problems.join('\n')));
         QObject *window = engine.rootObjects().first();

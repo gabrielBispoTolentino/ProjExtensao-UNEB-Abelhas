@@ -51,6 +51,8 @@ public:
     BleSensorClient *bleClient() { return &m_bleClient; }
 #endif
     OutsideWeather *outsideWeather() { return &m_weather; }
+    // A placa é da conta (só os donos atualizam o firmware dela).
+    bool isOwnedDevice(const QString &deviceId) const { return m_owned.contains(deviceId); }
 
     // Tela da placa: estatísticas e dados do gráfico. rangeHours <= 0 = todas as leituras.
     Q_INVOKABLE QVariantMap deviceStats(const QString &deviceId, int rangeHours);

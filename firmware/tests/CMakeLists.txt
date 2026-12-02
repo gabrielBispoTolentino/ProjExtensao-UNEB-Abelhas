@@ -45,7 +45,9 @@ foreach(scenario
         unacknowledged_batch_is_resent disconnect_midway_resumes
         record_written_while_waiting_for_ack wifi_first wifi_up_cloud_down
         no_wifi_retries_during_dump notify_failures_are_retried old_lines_on_the_card
-        record_interval_has_no_drift rtc_dead_battery_and_ntp no_rtc)
+        record_interval_has_no_drift rtc_dead_battery_and_ntp no_rtc
+        ota_update_succeeds ota_bad_checksum_is_refused ota_disconnect_aborts
+        ota_stalled_times_out ota_refused_without_room new_firmware_confirmed_after_a_minute)
     add_test(NAME ${scenario} COMMAND fw_sim ${scenario} ${WORK}/${scenario})
 endforeach()
 # Dois processos sobre a mesma pasta: o segundo é a placa reiniciada.

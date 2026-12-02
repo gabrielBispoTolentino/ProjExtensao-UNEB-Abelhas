@@ -30,6 +30,12 @@ using std::isnan;
 using std::max;
 using std::min;
 
+// Hora UTC no Windows (MSVC/MinGW) e no Linux/macOS, com os nomes do Windows.
+#ifndef _WIN32
+inline int gmtime_s(struct tm *out, const time_t *t) { return gmtime_r(t, out) ? 0 : -1; }
+inline time_t _mkgmtime(struct tm *t) { return timegm(t); }
+#endif
+
 #define PROGMEM
 
 // ── String do Arduino (o necessário para o sketch e o ArduinoJson) ──────────

@@ -271,6 +271,7 @@ struct NimBLEConnInfo
 {
     uint16_t mtu = 23;
     uint16_t getMTU() const { return mtu; }
+    uint16_t getConnHandle() const { return 1; }
 };
 
 struct NimBLEAttValue
@@ -328,6 +329,7 @@ public:
 };
 
 namespace sim {
+inline uint16_t connIntervalRequested = 0;   // updateConnParams (unidades de 1,25 ms)
 inline NimBLEServerCallbacks *bleServerCallbacks = nullptr;
 inline std::map<std::string, NimBLECharacteristic *> characteristics;   // por UUID
 }
@@ -350,6 +352,11 @@ public:
     void setCallbacks(NimBLEServerCallbacks *cb) { sim::bleServerCallbacks = cb; }
     NimBLEService *createService(const char *) { return new NimBLEService; }
     void start() {}
+    bool updateConnParams(uint16_t, uint16_t minInterval, uint16_t, uint16_t, uint16_t) const
+    {
+        sim::connIntervalRequested = minInterval;
+        return true;
+    }
 };
 
 #define BLE_HS_ADV_F_DISC_GEN   0x02
@@ -393,3 +400,128 @@ public:
     static bool startAdvertising() { return true; }
     static bool setDeviceName(const char *) { return true; }
 };
+
+// ── Atualização do firmware (Update + esp_ota_ops) ──────────────────────────
+namespace sim {
+
+// MD5 (RFC 1321), para conferir o firmware recebido como a ESP32 confere.
+inline std::string md5Hex(const std::string &input)
+{
+    static const uint32_t k[64] = {
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391};
+    static const int r[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+                              5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20,
+                              4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+                              6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+    std::string msg = input;
+    const uint64_t bits = uint64_t(input.size()) * 8;
+    msg += char(0x80);
+    while (msg.size() % 64 != 56) msg += char(0);
+    for (int i = 0; i < 8; ++i) msg += char((bits >> (8 * i)) & 0xff);
+    uint32_t h[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
+    for (size_t off = 0; off < msg.size(); off += 64) {
+        uint32_t w[16];
+        for (int i = 0; i < 16; ++i) {
+            const auto *b = reinterpret_cast<const uint8_t *>(msg.data() + off + 4 * i);
+            w[i] = b[0] | (b[1] << 8) | (b[2] << 16) | (uint32_t(b[3]) << 24);
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t f, g;
+            if (i < 16)      { f = (b & c) | (~b & d); g = i; }
+            else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; }
+            else if (i < 48) { f = b ^ c ^ d;          g = (3 * i + 5) % 16; }
+            else             { f = c ^ (b | ~d);       g = (7 * i) % 16; }
+            const uint32_t t = d;
+            d = c;
+            c = b;
+            const uint32_t x = a + f + k[i] + w[g];
+            b = b + ((x << r[i]) | (x >> (32 - r[i])));
+            a = t;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    }
+    char out[33];
+    for (int i = 0; i < 16; ++i) std::snprintf(out + 2 * i, 3, "%02x", (h[i / 4] >> (8 * (i % 4))) & 0xff);
+    return out;
+}
+
+inline uint32_t otaPartitionSize = 0x1E0000;   // "Minimal SPIFFS"; 0 = "Huge APP" (sem área de atualização)
+inline std::string flashedImage;               // firmware gravado e aceito por Update.end()
+inline bool runningPendingVerify = false;      // este boot é de um firmware novo, ainda não confirmado
+inline bool firmwareMarkedValid = false;
+inline int updateWrites = 0;
+
+} // namespace sim
+
+struct esp_partition_t { uint32_t size; };
+using esp_err_t = int;
+#define ESP_OK 0
+enum esp_ota_img_states_t { ESP_OTA_IMG_VALID = 2, ESP_OTA_IMG_PENDING_VERIFY = 1 };
+inline const esp_partition_t *esp_ota_get_next_update_partition(const esp_partition_t *)
+{
+    static esp_partition_t partition;
+    partition.size = sim::otaPartitionSize;
+    return sim::otaPartitionSize ? &partition : nullptr;
+}
+inline const esp_partition_t *esp_ota_get_running_partition() { static esp_partition_t running{0x1E0000}; return &running; }
+inline esp_err_t esp_ota_get_state_partition(const esp_partition_t *, esp_ota_img_states_t *state)
+{
+    *state = sim::runningPendingVerify ? ESP_OTA_IMG_PENDING_VERIFY : ESP_OTA_IMG_VALID;
+    return ESP_OK;
+}
+inline esp_err_t esp_ota_mark_app_valid_cancel_rollback()
+{
+    sim::runningPendingVerify = false;
+    sim::firmwareMarkedValid = true;
+    return ESP_OK;
+}
+
+class UpdateClass
+{
+public:
+    bool begin(size_t size)
+    {
+        if (size == 0 || size > sim::otaPartitionSize) { m_error = "Bad Size Given"; return false; }
+        m_size = size;
+        m_data.clear();
+        m_md5.clear();
+        m_active = true;
+        m_error = "No Error";
+        return true;
+    }
+    bool setMD5(const char *md5) { m_md5 = md5 ? md5 : ""; return m_md5.size() == 32; }
+    size_t write(uint8_t *data, size_t len)
+    {
+        ++sim::updateWrites;
+        if (!m_active || m_data.size() + len > m_size) { m_error = "Write Error"; return 0; }
+        m_data.append(reinterpret_cast<const char *>(data), len);
+        return len;
+    }
+    bool end()
+    {
+        if (!m_active) { m_error = "Not Started"; return false; }
+        m_active = false;
+        if (m_data.size() != m_size) { m_error = "Bad Size Given"; return false; }
+        if (!m_md5.empty() && sim::md5Hex(m_data) != m_md5) { m_error = "MD5 Check Failed"; return false; }
+        if (m_data.empty() || uint8_t(m_data[0]) != 0xE9) { m_error = "Magic Byte Check Failed"; return false; }
+        sim::flashedImage = m_data;
+        return true;
+    }
+    void abort() { m_active = false; m_data.clear(); m_error = "Aborted"; }
+    bool isRunning() const { return m_active; }
+    const char *errorString() const { return m_error.c_str(); }
+
+private:
+    std::string m_data, m_md5, m_error = "No Error";
+    size_t m_size = 0;
+    bool m_active = false;
+};
+inline UpdateClass Update;

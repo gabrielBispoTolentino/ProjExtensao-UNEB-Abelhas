@@ -42,6 +42,8 @@ qt_add_executable(appBeeDuino
     appupdater.h
     cloudsync.cpp
     cloudsync.h
+    firmwarerelease.cpp
+    firmwarerelease.h
     outsideweather.cpp
     outsideweather.h
     supabaseconfig.h
@@ -79,6 +81,7 @@ qt_add_qml_module(appBeeDuino
         BoardNamePage.qml
         RestartBoardPage.qml
         RecordIntervalPage.qml
+        FirmwareUpdatePage.qml
         DevicePage.qml
         DataCleanupPage.qml
         DataExportPage.qml

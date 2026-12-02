@@ -24,6 +24,10 @@ class SensorReadingStore;
 // como linhas JSON; as respostas da placa trazem um campo "type" e saem por
 // controlMessageReceived, em vez de serem tratadas como leituras.
 //
+// Firmware 2.0.0 em diante: uma característica a mais recebe um firmware
+// novo em pedaços binários (startFirmwareTransfer; o BoardControl conduz a
+// atualização com os comandos otaBegin / otaEnd).
+//
 // Ao conectar, o cliente acerta o relógio da placa ("time") e pede os
 // registros guardados no SD ("dump"); o SensorMonitor confirma cada lote
 // depois de guardá-lo (ver o despejo no firmware).
@@ -59,6 +63,13 @@ public:
     QMap<QString, QString> readyDevices() const;
     bool sendCommand(const QString &key, const QJsonObject &command);
 
+    // Manda um firmware novo para a característica de atualização da placa
+    // (depois de {"cmd":"otaBegin"} e da resposta "ready"), um pedaço do MTU
+    // por vez, cada um com confirmação. false: placa sem essa característica
+    // (firmware antigo) ou não conectada.
+    bool startFirmwareTransfer(const QString &key, const QByteArray &image);
+    void cancelFirmwareTransfer(const QString &key);
+
     // Conexão direta pelo endereço (ver acima). addDirectAddress() devolve a
     // chave da placa (o endereço normalizado) ou "" se o texto não é um
     // endereço válido; a conexão começa na hora.
@@ -88,6 +99,8 @@ signals:
     void connectionFailed(const QString &key);   // a conexão caiu com erro (ou nem chegou a abrir)
     void notABoard(const QString &key);          // conectou, mas o aparelho não tem o serviço da placa
     void nearbyDevicesChanged();
+    void firmwareTransferProgress(const QString &key, qint64 sent, qint64 total);
+    void firmwareTransferFinished(const QString &key, bool ok);   // ok: todos os pedaços confirmados
 
 private slots:
     void startScan();
@@ -105,6 +118,9 @@ private:
         bool                  ready      = false;  // notificações ligadas e RX encontrado
         QList<QByteArray>     writeQueue;          // pedaços de comando ainda não escritos
         bool                  writing    = false;  // uma escrita no RX por vez
+        QByteArray            firmware;            // firmware sendo enviado (vazio: nenhum)
+        qint64                firmwareSent = 0;    // bytes já confirmados pela placa
+        qint64                firmwareInFlight = 0;   // tamanho do pedaço esperando confirmação (0: nenhum)
     };
 
     struct Seen {
@@ -121,6 +137,8 @@ private:
     void setupService(const QString &key);
     void handleNotification(const QString &key, const QByteArray &chunk);
     void pumpWrites(const QString &key);
+    void pumpFirmware(const QString &key);
+    void failFirmwareTransfer(const QString &key);
     void dropConnection(const QString &key);
     void scheduleRescan();
     void setStatus(const QString &status);

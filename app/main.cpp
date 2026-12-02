@@ -12,6 +12,7 @@
 #include <QQuickStyle>
 
 #include "appupdater.h"
+#include "firmwarerelease.h"
 #include "legacydata.h"
 #include "sensormonitor.h"
 
@@ -57,9 +58,14 @@ int main(int argc, char *argv[])
     // Sessão da conta guardada ao lado do banco: o app abre já na conta (ou
     // na tela de entrada, sem piscar a lista antes).
     sensorMonitor.account()->load(QDir(dataDir).filePath(QStringLiteral("account.ini")));
+    // Firmware das placas publicado no GitHub, instalado pelo Bluetooth.
+    FirmwareRelease firmwareRelease;
 #ifdef HAVE_QT_BLUETOOTH
     // Ferramentas da placa por Bluetooth: Wi-Fi, nome, reinício... (null as esconde no QML).
-    BoardControl boardControl(sensorMonitor.bleClient());
+    BoardControl boardControl(sensorMonitor.bleClient(), &firmwareRelease);
+    boardControl.setOwnerCheck([&sensorMonitor](const QString &deviceId) {
+        return sensorMonitor.isOwnedDevice(deviceId);
+    });
     QObject *boardControlObject = &boardControl;
 #else
     QObject *boardControlObject = nullptr;
@@ -74,6 +80,7 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("boardControl"), boardControlObject);
     engine.rootContext()->setContextProperty(QStringLiteral("outsideWeather"), sensorMonitor.outsideWeather());
     engine.rootContext()->setContextProperty(QStringLiteral("appUpdater"), &appUpdater);
+    engine.rootContext()->setContextProperty(QStringLiteral("firmwareRelease"), &firmwareRelease);
     QObject::connect(
         &engine,
         &QQmlApplicationEngine::objectCreationFailed,
@@ -85,6 +92,10 @@ int main(int argc, char *argv[])
     sensorMonitor.start(QDir(dataDir).filePath(QStringLiteral("sensor_readings.db")));
     // Procura uma versão nova no GitHub; se houver, o QML pergunta se atualiza.
     appUpdater.start();
+#ifdef HAVE_QT_BLUETOOTH
+    // Sem Bluetooth não há como instalar: nem consulta.
+    firmwareRelease.start();
+#endif
 
 #ifdef Q_OS_ANDROID
     // Continua rodando fora da tela, com o andamento numa notificação.
