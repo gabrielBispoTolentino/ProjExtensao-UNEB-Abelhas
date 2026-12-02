@@ -49,7 +49,7 @@
 #include <algorithm>
 
 // Versão deste firmware (X.Y.Z). Para publicar uma versão nova: mude o
-// número, faça o commit e crie a tag firmware-vX.Y.Z (ver o README). O app
+// número, faça o commit e crie a tag firmware-vX.Y.Z (ver docs/DESENVOLVIMENTO.md). O app
 // oferece a versão publicada às placas com uma versão mais antiga.
 #define FIRMWARE_VERSION "2.0.0"
 
