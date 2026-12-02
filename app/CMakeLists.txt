@@ -186,8 +186,19 @@ if (ANDROID)
         foreach(_config RELWITHDEBINFO RELEASE MINSIZEREL DEBUG)
             set_target_properties(Qt6::qmlimportscanner PROPERTIES IMPORTED_LOCATION_${_config} "${_wrapper}")
         endforeach()
+    elseif (Python3_Interpreter_FOUND AND _scanner)
+        # Linux / macOS: o mesmo filtro, num script de shell executável.
+        set(_wrapper_dir "${CMAKE_CURRENT_BINARY_DIR}/qmlimportscanner_wrapper")
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/qmlimportscanner_basic_only.sh"
+             "#!/bin/sh\nset -e\n\"${_scanner}\" \"$@\" | \"${Python3_EXECUTABLE}\" -I \"${CMAKE_CURRENT_SOURCE_DIR}/tools/qml_imports_basic_only.py\"\n")
+        file(COPY "${CMAKE_CURRENT_BINARY_DIR}/qmlimportscanner_basic_only.sh" DESTINATION "${_wrapper_dir}"
+             FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+        foreach(_config RELWITHDEBINFO RELEASE MINSIZEREL DEBUG)
+            set_target_properties(Qt6::qmlimportscanner PROPERTIES
+                                  IMPORTED_LOCATION_${_config} "${_wrapper_dir}/qmlimportscanner_basic_only.sh")
+        endforeach()
     else()
-        message(STATUS "Android: all Qt Quick Controls styles will be packaged (no Python/Windows host)")
+        message(STATUS "Android: all Qt Quick Controls styles will be packaged (no Python)")
     endif()
 endif()
 

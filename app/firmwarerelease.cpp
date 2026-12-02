@@ -10,10 +10,17 @@
 #include <QRegularExpression>
 #include <QVersionNumber>
 
+#include <algorithm>
+#include <functional>
+
 namespace {
 
-constexpr auto releasesApi =
-    "https://api.github.com/repos/gabrielBispoTolentino/ProjExtensao-UNEB-Abelhas/releases?per_page=50";
+// API do repositório (público: a consulta não precisa de chave). As versões
+// do firmware são achadas pelas tags firmware-vX.Y.Z e lidas uma a uma em
+// /releases/tags/...: a lista /releases do GitHub demorou mais de meia hora
+// para mostrar a primeira versão publicada, e as tags aparecem na hora.
+constexpr auto repoApi = "https://api.github.com/repos/gabrielBispoTolentino/ProjExtensao-UNEB-Abelhas";
+constexpr int maxReleaseTries = 5;   // tags mais altas sem versão publicada (ou sem o .bin) a pular
 
 constexpr int checkTimeoutMs    = 30000;
 constexpr int downloadTimeoutMs = 60000;          // sem receber nenhum byte
@@ -73,18 +80,24 @@ void FirmwareRelease::check()
     if (m_checkReply) {
         return;
     }
-    // Endereço trocável só para testes, com um servidor local no lugar do GitHub.
-    const QString override = qEnvironmentVariable("BEEDUINO_FIRMWARE_API_URL");
-    QNetworkRequest request = githubRequest(QUrl(override.isEmpty() ? QString::fromLatin1(releasesApi) : override),
-                                            checkTimeoutMs);
-    request.setRawHeader("Accept", "application/vnd.github+json");
-    QNetworkReply *reply = m_network.get(request);
+    // 1. As tags firmware-vX.Y.Z; 2. a versão publicada da mais alta (onReleaseFinished).
+    QNetworkReply *reply = m_network.get(apiRequest(QStringLiteral("/git/matching-refs/tags/firmware-v")));
     m_checkReply = reply;
-    connect(reply, &QNetworkReply::finished, this, [this, reply] { onCheckFinished(reply); });
+    connect(reply, &QNetworkReply::finished, this, [this, reply] { onTagsFinished(reply); });
     emit changed();
 }
 
-void FirmwareRelease::onCheckFinished(QNetworkReply *reply)
+QNetworkRequest FirmwareRelease::apiRequest(const QString &path) const
+{
+    // Endereço trocável só para testes, com um servidor local no lugar do GitHub.
+    const QString override = qEnvironmentVariable("BEEDUINO_FIRMWARE_API_URL");
+    QNetworkRequest request = githubRequest(
+        QUrl((override.isEmpty() ? QString::fromLatin1(repoApi) : override) + path), checkTimeoutMs);
+    request.setRawHeader("Accept", "application/vnd.github+json");
+    return request;
+}
+
+void FirmwareRelease::onTagsFinished(QNetworkReply *reply)
 {
     reply->deleteLater();
     m_checkReply = nullptr;
@@ -96,47 +109,78 @@ void FirmwareRelease::onCheckFinished(QNetworkReply *reply)
         return;
     }
 
-    // A versão mais alta com tag firmware-vX.Y.Z e o .bin do programa.
-    static const QRegularExpression tagPattern(QStringLiteral("^firmware-v(\\d+\\.\\d+\\.\\d+)$"));
-    QVersionNumber best;
-    QJsonObject bestAsset;
-    const QJsonArray releases = QJsonDocument::fromJson(reply->readAll()).array();
-    for (const QJsonValue &value : releases) {
-        const QJsonObject release = value.toObject();
-        if (release.value(QStringLiteral("draft")).toBool()
-            || release.value(QStringLiteral("prerelease")).toBool()) {
-            continue;
+    static const QRegularExpression tagPattern(QStringLiteral("^refs/tags/firmware-v(\\d+\\.\\d+\\.\\d+)$"));
+    QList<QVersionNumber> versions;
+    const QJsonArray refs = QJsonDocument::fromJson(reply->readAll()).array();
+    for (const QJsonValue &value : refs) {
+        const auto match = tagPattern.match(value.toObject().value(QStringLiteral("ref")).toString());
+        if (match.hasMatch()) {
+            versions.append(QVersionNumber::fromString(match.captured(1)));
         }
-        const auto match = tagPattern.match(release.value(QStringLiteral("tag_name")).toString());
-        if (!match.hasMatch()) {
-            continue;
+    }
+    std::sort(versions.begin(), versions.end(), std::greater<QVersionNumber>());
+    m_candidates.clear();
+    for (const QVersionNumber &version : std::as_const(versions)) {
+        if (m_candidates.size() == maxReleaseTries) {
+            break;
         }
-        const QVersionNumber version = QVersionNumber::fromString(match.captured(1));
-        if (!best.isNull() && version <= best) {
-            continue;
-        }
-        const QString assetName = QStringLiteral("ColmeiaMonitor-%1.bin").arg(match.captured(1));
+        m_candidates.append(version.toString());
+    }
+    requestNextRelease();
+}
+
+// A versão publicada da tag mais alta que falta conferir.
+void FirmwareRelease::requestNextRelease()
+{
+    if (m_candidates.isEmpty()) {
+        emit changed();   // nenhuma versão publicada com o .bin: fica com o que já sabia
+        return;
+    }
+    const QString version = m_candidates.takeFirst();
+    QNetworkReply *reply = m_network.get(apiRequest(QStringLiteral("/releases/tags/firmware-v") + version));
+    m_checkReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, version] { onReleaseFinished(reply, version); });
+}
+
+void FirmwareRelease::onReleaseFinished(QNetworkReply *reply, const QString &version)
+{
+    reply->deleteLater();
+    m_checkReply = nullptr;
+
+    // Tag sem versão publicada (404, ou ainda rascunho): tenta a anterior.
+    // Outro erro (sem internet): fica com o que já sabia.
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (reply->error() != QNetworkReply::NoError && status != 404) {
+        qWarning().noquote() << QStringLiteral("Firmware check failed: %1").arg(reply->errorString());
+        m_candidates.clear();
+        emit changed();
+        return;
+    }
+    const QJsonObject release = QJsonDocument::fromJson(reply->readAll()).object();
+    QJsonObject asset;
+    if (status == 200 && !release.value(QStringLiteral("draft")).toBool()
+        && !release.value(QStringLiteral("prerelease")).toBool()) {
+        const QString assetName = QStringLiteral("ColmeiaMonitor-%1.bin").arg(version);
         const QJsonArray assets = release.value(QStringLiteral("assets")).toArray();
-        for (const QJsonValue &assetValue : assets) {
-            if (assetValue.toObject().value(QStringLiteral("name")).toString() == assetName) {
-                best = version;
-                bestAsset = assetValue.toObject();
+        for (const QJsonValue &value : assets) {
+            if (value.toObject().value(QStringLiteral("name")).toString() == assetName) {
+                asset = value.toObject();
                 break;
             }
         }
     }
-    if (best.isNull()) {
-        emit changed();
+    if (asset.isEmpty()) {
+        requestNextRelease();
         return;
     }
 
-    const QString version = best.toString();
+    m_candidates.clear();
     if (version != m_latestVersion) {
         m_latestVersion = version;
-        m_assetUrl = QUrl(bestAsset.value(QStringLiteral("browser_download_url")).toString());
-        m_assetSize = bestAsset.value(QStringLiteral("size")).toInteger();
+        m_assetUrl = QUrl(asset.value(QStringLiteral("browser_download_url")).toString());
+        m_assetSize = asset.value(QStringLiteral("size")).toInteger();
         m_assetSha256.clear();
-        const QString digest = bestAsset.value(QStringLiteral("digest")).toString();
+        const QString digest = asset.value(QStringLiteral("digest")).toString();
         if (digest.startsWith(QStringLiteral("sha256:"))) {
             m_assetSha256 = QByteArray::fromHex(digest.mid(7).toLatin1());
         }

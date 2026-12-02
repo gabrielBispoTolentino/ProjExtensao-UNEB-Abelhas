@@ -198,6 +198,24 @@ $BT/apksigner.bat sign --ks 'C:\Users\UNEB\BeeDuino-assinatura\beeduino-release.
 $BT/apksigner.bat verify --print-certs BeeDuino-X.Y.Z-android.apk
 ```
 
+No Linux, o mesmo com o Qt 6.12.0 para Android e o Qt 6.12.0 de desktop
+(`gcc_64`, o `QT_HOST_PATH`) instalados em `~/Qt` (pelo instalador do Qt ou
+pelo [aqtinstall](https://github.com/miurahr/aqtinstall):
+`aqt install-qt all_os android 6.12.0 android_arm64_v8a -m qtconnectivity --autodesktop -O ~/Qt`
+e o mesmo para `android_armv7`), o NDK 27.2.12479018 e o JDK 17:
+
+```sh
+SDK=~/Android/Sdk
+~/Qt/6.12.0/android_arm64_v8a/bin/qt-cmake -S app -B ~/bda -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DQT_HOST_PATH=$HOME/Qt/6.12.0/gcc_64 \
+  -DANDROID_SDK_ROOT=$SDK -DANDROID_NDK_ROOT=$SDK/ndk/27.2.12479018 \
+  -DQT_ANDROID_BUILD_ALL_ABIS=OFF "-DQT_ANDROID_ABIS=arm64-v8a;armeabi-v7a" \
+  -DFETCHCONTENT_SOURCE_DIR_ANDROID_OPENSSL=$SDK/android_openssl \
+  -DQT_ANDROID_MULTI_ABI_FORWARD_VARS=FETCHCONTENT_SOURCE_DIR_ANDROID_OPENSSL
+JAVA_HOME=<JDK 17> cmake --build ~/bda --target apk
+# zipalign e apksigner como acima (sem .bat), de $SDK/build-tools/<versão>.
+```
+
 Antes de publicar, confira se o SHA-256 que o `verify` mostra é o da tabela
 e se o APK tem uns 40 MB (com mais de 100 MB, as bibliotecas saíram sem
 compressão: veja `QT_ANDROID_LEGACY_PACKAGING` no `app/CMakeLists.txt`).

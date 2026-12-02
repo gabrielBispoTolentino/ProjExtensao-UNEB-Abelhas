@@ -2,8 +2,10 @@
 
 #include <QByteArray>
 #include <QNetworkAccessManager>
+#include <QNetworkRequest>
 #include <QObject>
 #include <QPointer>
+#include <QStringList>
 #include <QTimer>
 #include <QUrl>
 
@@ -14,7 +16,8 @@ class QNetworkReply;
 // .github/workflows/firmware.yml: tag firmware-vX.Y.Z com o arquivo
 // ColmeiaMonitor-X.Y.Z.bin.
 //
-// O app consulta a lista de versões ao abrir (e a cada 6 h). Quando uma placa
+// O app consulta as versões ao abrir (e a cada 6 h): as tags
+// firmware-vX.Y.Z e, da mais alta, a versão publicada com o arquivo. Quando uma placa
 // conectada por Bluetooth informa uma versão mais antiga (ou nenhuma, firmware
 // de antes da 2.0.0), o BoardControl oferece a atualização e pede o arquivo a
 // este objeto: ele baixa o .bin para a memória (cerca de 1,4 MB), confere o
@@ -22,7 +25,7 @@ class QNetworkReply;
 // para conferir o que recebeu.
 //
 // Os firmwares publicados nunca são a versão "Latest" do repositório (essa é
-// a do app, ver AppUpdater): por isso a consulta é à lista de versões.
+// a do app, ver AppUpdater): por isso a consulta é pelas tags.
 class FirmwareRelease : public QObject
 {
     Q_OBJECT
@@ -66,13 +69,17 @@ signals:
     void downloadFailed(const QString &message);
 
 private:
-    void onCheckFinished(QNetworkReply *reply);
+    QNetworkRequest apiRequest(const QString &path) const;
+    void onTagsFinished(QNetworkReply *reply);
+    void requestNextRelease();
+    void onReleaseFinished(QNetworkReply *reply, const QString &version);
     void onDownloadFinished(QNetworkReply *reply);
 
     QNetworkAccessManager   m_network;
     QPointer<QNetworkReply> m_checkReply;
     QPointer<QNetworkReply> m_downloadReply;
     QTimer                  m_recheck;
+    QStringList             m_candidates;   // versões (das tags) ainda por conferir, da mais alta
 
     QString                 m_latestVersion;
     QUrl                    m_assetUrl;

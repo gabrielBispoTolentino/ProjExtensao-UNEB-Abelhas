@@ -1,6 +1,7 @@
 // Firmware das placas publicado no GitHub (FirmwareRelease), com um servidor
-// local no lugar da API (BEEDUINO_FIRMWARE_API_URL): escolha da versão entre
-// as do app, rascunhos e pré-versões; comparação com a versão da placa;
+// local no lugar da API (BEEDUINO_FIRMWARE_API_URL): escolha da versão pelas
+// tags firmware-vX.Y.Z, pulando rascunhos (404), pré-versões e versões sem o
+// .bin; comparação com a versão da placa;
 // download conferido (tamanho, SHA-256, byte mágico) e MD5 para a placa.
 
 #include "fakehttpserver.h"
@@ -50,17 +51,27 @@ class TestFirmwareRelease : public QObject
         return QJsonObject{{"tag_name", tag}, {"draft", draft}, {"prerelease", pre}, {"assets", list}};
     }
 
-    QByteArray releases()
+    // Tags firmware-v... do repositório e a versão publicada de cada uma
+    // (sem entrada: tag sem versão publicada, ou rascunho, que o GitHub
+    // responde com 404 para quem não tem acesso).
+    QStringList tags;
+    QMap<QString, QJsonObject> releases;
+
+    void publishDefaults()
     {
-        const QJsonArray list{
-            release("v1.7.0", {"BeeDuino-1.7.0-android.apk"}),             // o app
-            release("firmware-v2.1.0", {"ColmeiaMonitor-2.1.0.bin"}, true),  // rascunho
-            release("firmware-v2.0.5", {"ColmeiaMonitor-2.0.5.bin"}, false, true),   // pré-versão
-            release("firmware-v2.0.2", {"notas.txt"}),                       // sem o .bin
-            release("firmware-v2.0.1", {"ColmeiaMonitor-2.0.1-usb.bin", "ColmeiaMonitor-2.0.1.bin"}),
-            release("firmware-v1.9.0", {"ColmeiaMonitor-1.9.0.bin"}),
-            release("firmware-beta", {"ColmeiaMonitor-beta.bin"}),
-        };
+        tags = QStringList{"firmware-v1.9.0", "firmware-v2.1.0", "firmware-v2.0.5", "firmware-v2.0.1",
+                           "firmware-vbeta"};
+        releases.clear();
+        releases["firmware-v2.0.5"] = release("firmware-v2.0.5", {"ColmeiaMonitor-2.0.5.bin"}, false, true);
+        releases["firmware-v2.0.1"] = release("firmware-v2.0.1", {"ColmeiaMonitor-2.0.1-usb.bin",
+                                                                  "ColmeiaMonitor-2.0.1.bin"});
+        releases["firmware-v1.9.0"] = release("firmware-v1.9.0", {"ColmeiaMonitor-1.9.0.bin"});
+    }
+
+    QByteArray tagRefs() const
+    {
+        QJsonArray list;
+        for (const QString &tag : tags) list.append(QJsonObject{{"ref", "refs/tags/" + tag}});
         return QJsonDocument(list).toJson();
     }
 
@@ -81,15 +92,21 @@ private slots:
         downloads = 0;
         server.requests.clear();
         if (!server.isListening()) QVERIFY(server.start());
+        publishDefaults();
         server.handler = [this](const FakeRequest &request) {
-            if (request.path == "/releases") return FakeResponse{200, releases()};
+            if (request.path == "/git/matching-refs/tags/firmware-v") return FakeResponse{200, tagRefs()};
+            if (request.path.startsWith("/releases/tags/")) {
+                const QString tag = request.path.mid(15);
+                return releases.contains(tag) ? FakeResponse{200, QJsonDocument(releases[tag]).toJson()}
+                                              : FakeResponse{404, R"({"message":"Not Found"})"};
+            }
             if (request.path == "/download/ColmeiaMonitor-2.0.1.bin") {
                 ++downloads;
                 return FakeResponse{downloadStatus, servedImage, "application/octet-stream"};
             }
             return FakeResponse{404, {}, "text/plain"};
         };
-        qputenv("BEEDUINO_FIRMWARE_API_URL", (server.baseUrl() + "/releases").toUtf8());
+        qputenv("BEEDUINO_FIRMWARE_API_URL", server.baseUrl().toUtf8());
     }
 
     void picksNewestPublishedFirmware()
@@ -101,6 +118,27 @@ private slots:
         QCOMPARE(firmware.size(), qint64(image.size()));
         const FakeRequest request = server.requests.last();
         QVERIFY(request.headers.value("user-agent").startsWith("BeeDuino/"));
+        // Tags, depois 2.1.0 (404), 2.0.5 (pré-versão) e 2.0.1.
+        QCOMPARE(server.requests.size(), 4);
+    }
+
+    void releaseWithoutTheBinIsSkipped()
+    {
+        tags << "firmware-v2.2.0";
+        releases["firmware-v2.2.0"] = release("firmware-v2.2.0", {"notas.txt"});
+        FirmwareRelease firmware;
+        QVERIFY(checkNow(firmware));
+        QCOMPARE(firmware.latestVersion(), QStringLiteral("2.0.1"));
+    }
+
+    void givesUpAfterFiveTagsWithoutARelease()
+    {
+        tags = QStringList{"firmware-v3.0.0", "firmware-v2.9.0", "firmware-v2.8.0", "firmware-v2.7.0",
+                           "firmware-v2.6.0", "firmware-v2.0.1"};
+        FirmwareRelease firmware;
+        QVERIFY(checkNow(firmware));
+        QVERIFY(firmware.latestVersion().isEmpty());
+        QCOMPARE(server.requests.size(), 6);   // as tags + as 5 mais altas
     }
 
     void comparesWithTheBoardVersion()
@@ -180,7 +218,7 @@ private slots:
 
     void downloadWithoutAReleaseFails()
     {
-        server.handler = [](const FakeRequest &) { return FakeResponse{200, "[]"}; };
+        tags.clear();
         FirmwareRelease firmware;
         QVERIFY(checkNow(firmware));
         QVERIFY(firmware.latestVersion().isEmpty());
