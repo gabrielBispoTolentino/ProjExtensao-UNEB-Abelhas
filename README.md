@@ -139,9 +139,10 @@ perdeu.
 A chave **não** fica no repositório (ele é público: com ela, qualquer um
 assinaria um "BeeDuino" falso que instala por cima do verdadeiro). Ela fica no
 computador do laboratório (UNEB), em `C:\Users\UNEB\BeeDuino-assinatura\`:
-`beeduino-release.jks` e `LEIA-ME.txt`, com o alias e a senha. **Guarde uma
-cópia dos dois arquivos fora desse computador** (gerenciador de senhas,
-pendrive guardado, Drive do projeto) e diga a quem mais publica onde está.
+`beeduino-release.jks` e `LEIA-ME.txt`, com o alias e a senha. Há uma cópia
+no repositório **privado** `gabrielBispoTolentino/beeduino-assinatura` (peça
+acesso ao dono; nunca o torne público nem copie a chave para este). Quem
+publica o APK precisa de acesso a ele.
 
 | | |
 |---|---|
