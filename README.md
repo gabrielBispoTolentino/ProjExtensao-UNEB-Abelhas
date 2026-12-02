@@ -107,6 +107,12 @@ baixado é conferido pelo SHA-256 informado pelo GitHub antes de ser instalado.
   apps vindos do BeeDuino, e o Google Play Protect pode perguntar se quer
   verificar o app (**Instalar sem verificar** também funciona).
 
+**Da 1.5.0 (ou anterior) para a 1.6.0 no Android:** a chave de assinatura do
+APK mudou, e o Android não instala a 1.6.0 por cima. Desinstale o BeeDuino,
+baixe o `.apk` da 1.6.0 aqui em Releases e instale. As leituras que já estão
+na nuvem voltam sozinhas; as que só estavam no celular se perdem. Da 1.6.0 em
+diante, a atualização pelo app volta a funcionar.
+
 Quem vem da versão com o nome antigo atualiza normalmente: no Windows os
 dados passam sozinhos para a pasta nova, e o programa passa a ser
 `BeeDuino.exe` (atalhos para `AbelhasPetterson.exe` deixam de funcionar na
@@ -119,9 +125,62 @@ Para publicar uma versão que o atualizador reconheça:
 - `BeeDuino-X.Y.Z-windows.zip` montado por `app/tools/package_windows.py`
   (ele inclui uma cópia `AbelhasPetterson.exe`, que o atualizador das versões
   1.2.0 a 1.4.0 procura);
-- `BeeDuino-X.Y.Z-android.apk`, assinado sempre com a mesma chave (com outra,
-  o Android recusa a atualização);
+- `BeeDuino-X.Y.Z-android.apk`, assinado sempre com a mesma chave (ver
+  abaixo);
 - o texto das notas antes do primeiro título `##` é o resumo mostrado no app.
+
+#### Chave de assinatura do Android
+
+Todo APK publicado precisa ser assinado com **a mesma chave**: com outra, o
+Android recusa a atualização e cada usuário tem de desinstalar e instalar de
+novo. Isso aconteceu na 1.6.0, porque a chave das versões até a 1.5.0 se
+perdeu.
+
+A chave **não** fica no repositório (ele é público: com ela, qualquer um
+assinaria um "BeeDuino" falso que instala por cima do verdadeiro). Ela fica no
+computador do laboratório (UNEB), em `C:\Users\UNEB\BeeDuino-assinatura\`:
+`beeduino-release.jks` e `LEIA-ME.txt`, com o alias e a senha. **Guarde uma
+cópia dos dois arquivos fora desse computador** (gerenciador de senhas,
+pendrive guardado, Drive do projeto) e diga a quem mais publica onde está.
+
+| | |
+|---|---|
+| Arquivo | `beeduino-release.jks` (PKCS12) |
+| Alias | `beeduino` |
+| Certificado | `CN=BeeDuino, OU=ProjExtensao UNEB Abelhas, O=UNEB, C=BR`, válido até 2076 |
+| SHA-256 | `E9:07:E0:E3:87:AD:3A:12:6A:CF:CD:00:41:82:4F:54:9B:5B:3A:79:86:05:E1:03:91:E1:8D:26:15:9E:EB:44` |
+
+Chave antiga (até a 1.5.0, perdida): `CN=Abelhas Petterson`, SHA-256
+`80:F5:46:D5:68:D4:32:A6:49:67:67:DA:91:4C:AA:8D:5B:D8:3D:86:D1:51:17:F3:5A:AD:25:18:E9:6E:14:CA`.
+
+Gerar e assinar o APK (Git Bash, com o JDK 17 em `JAVA_HOME` e no `PATH`;
+`SDK` é o Android SDK, ex.: `C:/Users/UNEB/AppData/Local/Android/Sdk`):
+
+```sh
+# Pasta de build com caminho curto (ex.: C:/Users/UNEB/bda): o build das duas
+# ABIs fica aninhado e passa do limite de caminho do Windows numa pasta funda.
+cmd //c "C:\Qt\6.12.0\android_arm64_v8a\bin\qt-cmake.bat" -S app -B C:/Users/UNEB/bda -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DQT_HOST_PATH=C:/Qt/6.12.0/mingw_64 \
+  -DANDROID_SDK_ROOT=$SDK -DANDROID_NDK_ROOT=$SDK/ndk/27.2.12479018 \
+  -DQT_ANDROID_BUILD_ALL_ABIS=OFF "-DQT_ANDROID_ABIS=arm64-v8a;armeabi-v7a" \
+  -DFETCHCONTENT_SOURCE_DIR_ANDROID_OPENSSL=$SDK/android_openssl \
+  -DQT_ANDROID_MULTI_ABI_FORWARD_VARS=FETCHCONTENT_SOURCE_DIR_ANDROID_OPENSSL
+cmake --build C:/Users/UNEB/bda --target apk
+# (as duas linhas do OpenSSL usam a cópia que vem com o SDK no lugar do
+#  download, que pode falhar; sem a segunda, o build da armeabi-v7a não a vê)
+
+BT=$SDK/build-tools/37.0.0
+$BT/zipalign -f -p 4 C:/Users/UNEB/bda/android-build/build/outputs/apk/release/android-build-release-unsigned.apk \
+  BeeDuino-X.Y.Z-android.apk
+# Pede a senha do LEIA-ME.txt (a mesma vale para a chave).
+$BT/apksigner.bat sign --ks 'C:\Users\UNEB\BeeDuino-assinatura\beeduino-release.jks' \
+  --ks-key-alias beeduino BeeDuino-X.Y.Z-android.apk
+$BT/apksigner.bat verify --print-certs BeeDuino-X.Y.Z-android.apk
+```
+
+Antes de publicar, confira se o SHA-256 que o `verify` mostra é o da tabela
+e se o APK tem uns 40 MB (com mais de 100 MB, as bibliotecas saíram sem
+compressão: veja `QT_ANDROID_LEGACY_PACKAGING` no `app/CMakeLists.txt`).
 
 ## Configuração
 

@@ -126,6 +126,9 @@ if (ANDROID)
         # android/res guarda o ícone adaptável (abelha sobre creme).
         QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/android"
         QT_ANDROID_APP_ICON "@mipmap/ic_launcher"
+        # Bibliotecas comprimidas no APK: no Qt 6.12 o padrão passou a ser sem
+        # compressão, e o APK ia de ~40 MB para ~100 MB de download.
+        QT_ANDROID_LEGACY_PACKAGING TRUE
     )
     qt_add_android_permission(appBeeDuino NAME android.permission.INTERNET)
     qt_add_android_permission(appBeeDuino NAME android.permission.ACCESS_NETWORK_STATE)
