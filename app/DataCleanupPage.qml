@@ -2,8 +2,9 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// Apaga leituras: de uma placa ou de todas, só as antigas ou tudo, neste
-// aparelho (SQLite local) e/ou no Supabase (exige a senha de administrador).
+// Apaga leituras: de uma placa ou de todas as da conta, só as antigas ou
+// tudo, neste aparelho (SQLite local) e/ou no Supabase (só das placas de que
+// a conta é dona).
 Item {
     id: root
 
@@ -21,7 +22,7 @@ Item {
         { days: 365, label: "Mais antigos que 1 ano" }
     ]
 
-    // "Todas as colmeias" + as placas conhecidas neste aparelho (ver updateBoards).
+    // "Todas as colmeias" + as placas da conta (ver updateBoards).
     property var boards: []
 
     function records(count) {
@@ -38,8 +39,8 @@ Item {
     // sensorMonitor.devices muda a cada valor ao vivo (2 s): a lista só é
     // trocada quando as placas mudam, para não fechar se estiver aberta.
     function updateBoards() {
-        const list = [{ deviceId: "", name: "Todas as colmeias" }].concat(
-            sensorMonitor.devices.map(d => ({
+        const list = [{ deviceId: "", name: "Todas as suas colmeias" }].concat(
+            sensorMonitor.devices.filter(d => d.owned).map(d => ({
                 deviceId: d.deviceId,
                 name: d.name === d.deviceId ? d.name : d.name + " (" + d.deviceId + ")"
             })))
@@ -61,7 +62,7 @@ Item {
                      ? "todos os registros"
                      : "os registros " + periods.find(p => p.days === olderThanDays).label.toLowerCase()
         const board = boards.find(b => b.deviceId === deviceId)
-        const of = deviceId === "" ? " de todas as colmeias" : " de \"" + (board ? board.name : deviceId) + "\""
+        const of = deviceId === "" ? " de todas as suas colmeias" : " de \"" + (board ? board.name : deviceId) + "\""
         const where = local && cloud ? " neste aparelho e na nuvem"
                     : cloud ? " na nuvem" : " neste aparelho"
         return what + of + where
@@ -82,8 +83,6 @@ Item {
         }
         function onDataCleaned() {
             root.refreshCount()
-            if (!sensorMonitor.cleanupFailed)
-                passwordField.text = ""
         }
         // Registros novos chegam a cada minuto ou mais; mantém a contagem em dia.
         function onDeviceReadingAdded(deviceId) {
@@ -194,25 +193,9 @@ Item {
                     Layout.leftMargin: 34
                     Layout.topMargin: -8
                     text: sensorMonitor.cloudConfigured
-                          ? "Some para todos os celulares e computadores que ainda não baixaram esses "
-                            + "registros. Quem já baixou mantém a cópia até limpar o próprio aparelho."
+                          ? "Some para todos os donos da placa, nos aparelhos que ainda não baixaram "
+                            + "esses registros. Quem já baixou mantém a cópia até limpar o próprio aparelho."
                           : "Nuvem não configurada."
-                }
-
-                // ── Senha (só para a nuvem) ────────────────────────────────
-                SectionHeading {
-                    visible: root.cloud
-                    text: "3. Digite a senha de administrador"
-                }
-                TextField {
-                    id: passwordField
-                    Layout.fillWidth: true
-                    implicitHeight: Theme.touch
-                    visible: root.cloud
-                    enabled: !sensorMonitor.cleaning
-                    echoMode: TextInput.Password
-                    placeholderText: "Senha definida no Supabase"
-                    inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
                 }
 
                 ActionButton {
@@ -220,9 +203,7 @@ Item {
                     Layout.topMargin: 8
                     kind: "danger"
                     text: sensorMonitor.cleaning ? "Apagando..." : "Apagar dados"
-                    enabled: (root.local || root.cloud)
-                             && (!root.cloud || passwordField.text !== "")
-                             && !sensorMonitor.cleaning
+                    enabled: (root.local || root.cloud) && !sensorMonitor.cleaning
                     onClicked: confirmDialog.open()
                 }
 
@@ -243,7 +224,6 @@ Item {
                  + (root.local && root.localCount.pending > 0
                     ? "\n\nAtenção: " + root.pendingText(root.localCount.pending)
                     : "")
-        onAccepted: sensorMonitor.cleanData(root.deviceId, root.olderThanDays, root.local, root.cloud,
-                                            root.cloud ? passwordField.text : "")
+        onAccepted: sensorMonitor.cleanData(root.deviceId, root.olderThanDays, root.local, root.cloud)
     }
 }

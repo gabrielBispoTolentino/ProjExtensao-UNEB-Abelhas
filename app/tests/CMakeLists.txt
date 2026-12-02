@@ -23,16 +23,21 @@ enable_testing()
 set(APP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/..)
 set(BEEDUINO_APP_BUILD_DIR "" CACHE PATH "Pasta de build do app (para o tst_qml)")
 
-# O CloudSync é compilado a partir de uma cópia, ao lado de um
+# O CloudSync e o Account são compilados a partir de cópias, ao lado de um
 # supabaseconfig.h que aponta para o servidor falso: o #include
 # "supabaseconfig.h" procura primeiro na pasta do próprio .cpp, então só
 # copiando ele deixa de achar o arquivo de verdade.
 set(FAKE_CLOUD_DIR ${CMAKE_CURRENT_BINARY_DIR}/fakecloud)
 configure_file(${APP_DIR}/cloudsync.cpp ${FAKE_CLOUD_DIR}/cloudsync.cpp COPYONLY)
+configure_file(${APP_DIR}/account.cpp ${FAKE_CLOUD_DIR}/account.cpp COPYONLY)
 configure_file(supabaseconfig_test.h ${FAKE_CLOUD_DIR}/supabaseconfig.h COPYONLY)
 
 # ── Código do app sob teste ─────────────────────────────────────────────────
 add_library(beeduino_core STATIC
+    ${APP_DIR}/account.h
+    ${FAKE_CLOUD_DIR}/account.cpp
+    ${APP_DIR}/boardowners.cpp
+    ${APP_DIR}/boardowners.h
     ${APP_DIR}/appupdater.cpp
     ${APP_DIR}/appupdater.h
     ${APP_DIR}/cloudsync.h
@@ -74,6 +79,7 @@ endfunction()
 beeduino_test(tst_payload)
 beeduino_test(tst_store)
 beeduino_test(tst_cloudsync)
+beeduino_test(tst_account)
 beeduino_test(tst_monitor)
 beeduino_test(tst_updater)
 beeduino_test(tst_legacydata)

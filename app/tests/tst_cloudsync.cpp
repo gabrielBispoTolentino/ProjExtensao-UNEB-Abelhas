@@ -3,6 +3,7 @@
 // recusado isolado, erros, cursor do download, paginação e a limpeza remota.
 // Só os caminhos imediatos: as novas tentativas esperam 30 s ou mais.
 
+#include "account.h"
 #include "cloudsync.h"
 #include "fakehttpserver.h"
 #include "supabaseconfig_test.h"
@@ -73,7 +74,8 @@ private slots:
         QVERIFY(db.store.insertReading(unnamed, false, nullptr, &error));
         server->handler = acceptAll;
 
-        CloudSync cloud(&db.store);
+        Account account;
+        CloudSync cloud(&db.store, &account);
         cloud.start();
         QTRY_COMPARE_WITH_TIMEOUT(db.pending(), 0, 5000);
         QVERIFY(cloud.isOnline());
@@ -126,7 +128,8 @@ private slots:
             return {200, "[]"};
         };
 
-        CloudSync cloud(&db.store);
+        Account account;
+        CloudSync cloud(&db.store, &account);
         cloud.start();
         QTRY_COMPARE_WITH_TIMEOUT(db.rejected(), 1, 10000);
         // Depois de separar o recusado, o que sobrou do lote sobe na sequência.
@@ -146,7 +149,8 @@ private slots:
         server->handler = [](const FakeRequest &request) -> FakeResponse {
             return request.method == "POST" ? FakeResponse{503, "busy"} : FakeResponse{200, "[]"};
         };
-        CloudSync cloud(&db.store);
+        Account account;
+        CloudSync cloud(&db.store, &account);
         cloud.start();
         QTRY_VERIFY_WITH_TIMEOUT(!server->requestsTo("POST", "/rest/v1/readings").isEmpty(), 5000);
         QTest::qWait(300);
@@ -162,7 +166,8 @@ private slots:
         TempStore db;
         QString error;
         QVERIFY(db.store.insertReading(record(20, 1, 30, 50, secsAgo(60)), false, nullptr, &error));
-        CloudSync cloud(&db.store);
+        Account account;
+        CloudSync cloud(&db.store, &account);
         QSignalSpy state(&cloud, &CloudSync::stateChanged);
         cloud.start();
         QTRY_VERIFY_WITH_TIMEOUT(state.count() > 0 && !cloud.isOnline(), 5000);
@@ -178,7 +183,8 @@ private slots:
         server->handler = [](const FakeRequest &request) -> FakeResponse {
             return request.method == "GET" ? FakeResponse{200, rowsJson(10, 2)} : FakeResponse{201, {}};
         };
-        CloudSync cloud(&db.store);
+        Account account;
+        CloudSync cloud(&db.store, &account);
         QSignalSpy received(&cloud, &CloudSync::readingsReceived);
         cloud.start();
         QTRY_COMPARE_WITH_TIMEOUT(received.count(), 1, 5000);
@@ -200,7 +206,7 @@ private slots:
         // Próxima abertura do app: continua do cursor e reconfere os últimos 2 min.
         server->requests.clear();
         server->handler = acceptAll;
-        CloudSync again(&db.store);
+        CloudSync again(&db.store, &account);
         again.start();
         QTRY_VERIFY_WITH_TIMEOUT(!server->requestsTo("GET", "/rest/v1/readings").isEmpty(), 5000);
         const QString orFilter = server->requestsTo("GET", "/rest/v1/readings").first().query.queryItemValue("or", QUrl::FullyDecoded);
@@ -220,7 +226,8 @@ private slots:
             if (id == "gt.1000") return {200, rowsJson(1001, 3)};
             return {200, "[]"};
         };
-        CloudSync cloud(&db.store);
+        Account account;
+        CloudSync cloud(&db.store, &account);
         QObject::connect(&cloud, &CloudSync::readingsReceived, [&db](const QList<SensorPayload> &readings) {
             QString error;
             db.store.insertCloudReadings(readings, &error);
@@ -241,7 +248,8 @@ private slots:
             // Envio falha (5xx) para que só o download resolva o pendente.
             return request.method == "GET" ? FakeResponse{200, rowsJson(10, 1)} : FakeResponse{503, {}};
         };
-        CloudSync cloud(&db.store);
+        Account account;
+        CloudSync cloud(&db.store, &account);
         QObject::connect(&cloud, &CloudSync::readingsReceived, [&db](const QList<SensorPayload> &readings) {
             QString e;
             db.store.insertCloudReadings(readings, &e);
@@ -256,7 +264,8 @@ private slots:
     {
         TempStore db;
         server->handler = [](const FakeRequest &) -> FakeResponse { return {401, R"({"message":"Invalid API key"})"}; };
-        CloudSync cloud(&db.store);
+        Account account;
+        CloudSync cloud(&db.store, &account);
         cloud.start();
         QTRY_VERIFY_WITH_TIMEOUT(cloud.hasServerError(), 5000);
         QVERIFY(cloud.isOnline());   // alcançou o servidor, que recusou
@@ -273,7 +282,8 @@ private slots:
                                         {"inserted_at", "2026-10-21T17:00:00+00:00"}}};
             return {200, QJsonDocument(rows).toJson()};
         };
-        CloudSync cloud(&db.store);
+        Account account;
+        CloudSync cloud(&db.store, &account);
         QSignalSpy received(&cloud, &CloudSync::readingsReceived);
         cloud.start();
         QTRY_COMPARE_WITH_TIMEOUT(received.count(), 1, 5000);
@@ -287,6 +297,141 @@ private slots:
         QVERIFY(found && qIsNaN(latest.humidity));
     }
 
+    // ── Com conta: placas da conta e histórico ─────────────────────────────
+    void signedInFetchesBoardsBeforeReadings()
+    {
+        TempStore db;
+        writeSession(db.dir.filePath("account.ini"));
+        Account account;
+        account.load(db.dir.filePath("account.ini"));
+        QVERIFY(account.signedIn());
+        server->handler = [](const FakeRequest &request) -> FakeResponse {
+            if (request.path == "/rest/v1/device_owners") {
+                return {200, QStringLiteral(R"([{"device_id":"%1"}])").arg(deviceId).toUtf8()};
+            }
+            return acceptAll(request);
+        };
+        CloudSync cloud(&db.store, &account);
+        QSignalSpy owners(&cloud, &CloudSync::ownersRefreshed);
+        cloud.start();
+        QTRY_VERIFY_WITH_TIMEOUT(!server->requestsTo("GET", "/rest/v1/readings").isEmpty(), 5000);
+
+        // A lista de placas vem antes do primeiro download, com o token da conta.
+        QCOMPARE(server->requests.first().path, QStringLiteral("/rest/v1/device_owners"));
+        QCOMPARE(server->requests.first().headers.value("authorization"), QByteArray("Bearer access-1"));
+        QCOMPARE(server->requestsTo("GET", "/rest/v1/readings").first().headers.value("authorization"),
+                 QByteArray("Bearer access-1"));
+        QCOMPARE(owners.count(), 1);
+        QCOMPARE(owners.first().at(0).toStringList(), QStringList{deviceId});
+
+        // Cursor no zero: o download normal já traz o histórico dela.
+        QList<SensorReadingStore::OwnedDevice> owned;
+        QString error;
+        QVERIFY(db.store.ownedDevices(&owned, &error));
+        QCOMPARE(owned.size(), 1);
+        QVERIFY(owned.first().historyComplete);
+        QTest::qWait(300);
+        for (const FakeRequest &request : server->requestsTo("GET", "/rest/v1/readings")) {
+            QVERIFY2(!request.query.hasQueryItem("device_id"), "no separate history download needed");
+        }
+    }
+
+    void boardAddedLaterGetsItsHistory()
+    {
+        // A conta já sincronizava (cursor em 5000) quando ganhou a placa: os
+        // registros antigos dela têm id menor e vêm à parte, em páginas.
+        TempStore db;
+        QString error;
+        QVERIFY(db.store.setSyncValue("supabase_last_id", "5000", &error));
+        writeSession(db.dir.filePath("account.ini"));
+        Account account;
+        account.load(db.dir.filePath("account.ini"));
+        server->handler = [](const FakeRequest &request) -> FakeResponse {
+            if (request.path == "/rest/v1/device_owners") {
+                return {200, QStringLiteral(R"([{"device_id":"%1"}])").arg(deviceId).toUtf8()};
+            }
+            if (request.method == "GET" && request.query.hasQueryItem("device_id")) {
+                const QString id = request.query.queryItemValue("id");
+                if (id == "gt.0") return {200, rowsJson(1, 1000)};
+                if (id == "gt.1000") return {200, rowsJson(1001, 5)};
+                return {200, "[]"};
+            }
+            return acceptAll(request);
+        };
+        CloudSync cloud(&db.store, &account);
+        QObject::connect(&cloud, &CloudSync::readingsReceived, [&db](const QList<SensorPayload> &readings) {
+            QString e;
+            db.store.insertCloudReadings(readings, &e);
+        });
+        cloud.start();
+        QTRY_COMPARE_WITH_TIMEOUT(db.total(), 1005, 10000);
+
+        QList<FakeRequest> history;
+        for (const FakeRequest &request : server->requestsTo("GET", "/rest/v1/readings")) {
+            if (request.query.hasQueryItem("device_id")) history.append(request);
+        }
+        QCOMPARE(history.first().query.queryItemValue("device_id"), "eq." + deviceId);
+        QTRY_VERIFY_WITH_TIMEOUT([&db] {
+            QList<SensorReadingStore::OwnedDevice> owned;
+            QString e;
+            return db.store.ownedDevices(&owned, &e) && owned.size() == 1 && owned.first().historyComplete;
+        }(), 5000);
+        QCOMPARE(db.store.syncValue("supabase_last_id"), QStringLiteral("5000"));   // cursor normal não muda
+    }
+
+    void boardRemovedFromAccountIsReported()
+    {
+        TempStore db;
+        QString error;
+        QVERIFY(db.store.setOwnedDevice("AABBCCDDEEFF", true, &error));
+        writeSession(db.dir.filePath("account.ini"));
+        Account account;
+        account.load(db.dir.filePath("account.ini"));
+        server->handler = [](const FakeRequest &request) -> FakeResponse {
+            return request.path == "/rest/v1/device_owners" ? FakeResponse{200, "[]"} : acceptAll(request);
+        };
+        CloudSync cloud(&db.store, &account);
+        QSignalSpy owners(&cloud, &CloudSync::ownersRefreshed);
+        cloud.start();
+        QTRY_COMPARE_WITH_TIMEOUT(owners.count(), 1, 5000);
+        QCOMPARE(owners.first().at(1).toStringList(), QStringList{"AABBCCDDEEFF"});
+        QList<SensorReadingStore::OwnedDevice> owned;
+        QVERIFY(db.store.ownedDevices(&owned, &error));
+        QVERIFY(owned.isEmpty());
+    }
+
+    void expiredTokenIsRefreshedNotRejected()
+    {
+        // Um 401 no envio é o token vencido, não um registro ruim: nada é
+        // marcado como recusado, a conta renova o token e o envio vai de novo.
+        TempStore db;
+        QString error;
+        QVERIFY(db.store.insertReading(record(20, 1, 30, 50, secsAgo(60)), false, nullptr, &error));
+        writeSession(db.dir.filePath("account.ini"));
+        Account account;
+        account.load(db.dir.filePath("account.ini"));
+        server->handler = [](const FakeRequest &request) -> FakeResponse {
+            if (request.path == "/auth/v1/token") {
+                return {200, QStringLiteral(R"({"access_token":"access-2","refresh_token":"refresh-2","expires_in":3600,"user":{"id":"%1","email":"joao@exemplo.com"}})")
+                                 .arg(userId).toUtf8()};
+            }
+            if (request.path == "/rest/v1/device_owners") return {200, "[]"};
+            if (request.method == "POST" && request.path == "/rest/v1/readings") {
+                return request.headers.value("authorization") == "Bearer access-1"
+                           ? FakeResponse{401, R"({"code":"PGRST301","message":"JWT expired"})"}
+                           : FakeResponse{201, {}};
+            }
+            return {200, "[]"};
+        };
+        CloudSync cloud(&db.store, &account);
+        cloud.start();
+        QTRY_VERIFY_WITH_TIMEOUT(!server->requestsTo("POST", "/auth/v1/token").isEmpty(), 5000);
+        QCOMPARE(db.rejected(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(db.pending(), 0, 15000);
+        QVERIFY(!cloud.hasServerError());
+        QVERIFY(account.signedIn());
+    }
+
     // ── Limpeza na nuvem ───────────────────────────────────────────────────
     void deleteRemoteInBatches()
     {
@@ -298,16 +443,17 @@ private slots:
             }
             return acceptAll(request);
         };
-        CloudSync cloud(&db.store);
+        Account account;
+        CloudSync cloud(&db.store, &account);
         QSignalSpy finished(&cloud, &CloudSync::remoteDeleteFinished);
-        cloud.deleteRemote(QStringLiteral("segredo"), deviceId, QDateTime(QDate(2026, 10, 1), QTime(0, 0), QTimeZone::UTC));
+        cloud.deleteRemote(deviceId, QDateTime(QDate(2026, 10, 1), QTime(0, 0), QTimeZone::UTC));
         QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
         QCOMPARE(finished.first().at(0).value<CloudSync::DeleteResult>(), CloudSync::DeleteResult::Done);
         QCOMPARE(finished.first().at(1).toLongLong(), 10005);
         QCOMPARE(calls, 2);
 
         const QJsonObject args = QJsonDocument::fromJson(server->requestsTo("POST", "/rest/v1/rpc/delete_readings").first().body).object();
-        QCOMPARE(args.value("admin_password").toString(), QStringLiteral("segredo"));
+        QVERIFY2(!args.contains("admin_password"), "the admin password is gone");
         QCOMPARE(args.value("target_device_id").toString(), deviceId);
         QVERIFY(args.value("recorded_before").toString().startsWith("2026-10-01T00:00:00"));
         QCOMPARE(args.value("max_rows").toInt(), 10000);
@@ -318,8 +464,8 @@ private slots:
         QTest::addColumn<int>("status");
         QTest::addColumn<QByteArray>("body");
         QTest::addColumn<int>("expected");
-        QTest::newRow("wrong password") << 400 << QByteArray(R"({"code":"28P01"})") << int(CloudSync::DeleteResult::WrongPassword);
-        QTest::newRow("password not set") << 400 << QByteArray(R"({"code":"28000"})") << int(CloudSync::DeleteResult::PasswordNotSet);
+        QTest::newRow("not an owner") << 400 << QByteArray(R"({"code":"BD001"})") << int(CloudSync::DeleteResult::NotOwner);
+        QTest::newRow("not signed in") << 400 << QByteArray(R"({"code":"28000"})") << int(CloudSync::DeleteResult::NotSignedIn);
         QTest::newRow("function missing") << 404 << QByteArray(R"({"code":"PGRST202"})") << int(CloudSync::DeleteResult::NotInstalled);
         QTest::newRow("other") << 500 << QByteArray("oops") << int(CloudSync::DeleteResult::ServerError);
         QTest::newRow("not a number") << 200 << QByteArray("\"ok\"") << int(CloudSync::DeleteResult::ServerError);
@@ -331,9 +477,10 @@ private slots:
         QFETCH(int, expected);
         TempStore db;
         server->handler = [status, body](const FakeRequest &) -> FakeResponse { return {status, body}; };
-        CloudSync cloud(&db.store);
+        Account account;
+        CloudSync cloud(&db.store, &account);
         QSignalSpy finished(&cloud, &CloudSync::remoteDeleteFinished);
-        cloud.deleteRemote(QStringLiteral("x"), QString(), QDateTime());
+        cloud.deleteRemote(QString(), QDateTime());
         QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
         QCOMPARE(int(finished.first().at(0).value<CloudSync::DeleteResult>()), expected);
     }
@@ -343,9 +490,10 @@ private slots:
         delete server;
         server = nullptr;
         TempStore db;
-        CloudSync cloud(&db.store);
+        Account account;
+        CloudSync cloud(&db.store, &account);
         QSignalSpy finished(&cloud, &CloudSync::remoteDeleteFinished);
-        cloud.deleteRemote(QStringLiteral("x"), QString(), QDateTime());
+        cloud.deleteRemote(QString(), QDateTime());
         QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
         QCOMPARE(finished.first().at(0).value<CloudSync::DeleteResult>(), CloudSync::DeleteResult::Offline);
     }

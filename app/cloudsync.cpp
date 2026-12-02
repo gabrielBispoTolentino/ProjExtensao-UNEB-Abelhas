@@ -2,6 +2,7 @@
 
 #include "cloudsync.h"
 
+#include "account.h"
 #include "sensorreadingstore.h"
 #include "supabaseconfig.h"
 
@@ -9,6 +10,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkReply>
+#include <QSet>
 #include <QUrl>
 #include <QtNumeric>
 
@@ -20,18 +22,20 @@ constexpr int retryBaseMs      = 30000;   // primeira nova tentativa após falha
 constexpr int retryMaxMs       = 600000;  // ...dobrando até 10 min
 constexpr int pageSize         = 1000;    // linhas por download (máximo padrão do Supabase)
 constexpr int uploadBatch      = 500;
-constexpr int requestTimeoutMs = 20000;
 // Linhas inseridas até este tempo antes da mais recente vista são buscadas de
 // novo, caso tenham aparecido depois de linhas com id maior.
 constexpr int recheckWindowSecs = 120;
 
 // Linhas apagadas por chamada de delete_readings (cada uma precisa terminar
-// nos poucos segundos que o Supabase permite à chave pública).
+// nos poucos segundos que o Supabase permite a um pedido).
 constexpr int deleteBatch      = 10000;
 
 constexpr auto lastRemoteIdKey     = "supabase_last_id";
 constexpr auto latestInsertedAtKey = "supabase_last_inserted_at";
 constexpr auto recheckFloorKey     = "supabase_recheck_floor";
+
+const QString readingColumns =
+    QStringLiteral("select=id,device_id,device_name,recorded_at,temperature,humidity,boot,seq,inserted_at");
 
 // Código HTTP de uma resposta; 0 quando o servidor nem foi alcançado.
 int httpStatus(QNetworkReply *reply)
@@ -41,14 +45,15 @@ int httpStatus(QNetworkReply *reply)
 
 } // namespace
 
-CloudSync::CloudSync(SensorReadingStore *store, QObject *parent)
+CloudSync::CloudSync(SensorReadingStore *store, Account *account, QObject *parent)
     : QObject(parent)
     , m_store(store)
+    , m_account(account)
     , m_batchLimit(uploadBatch)
     , m_pushRetryMs(retryBaseMs)
 {
     m_pullTimer.setInterval(pullIntervalMs);
-    connect(&m_pullTimer, &QTimer::timeout, this, [this]() { pull(); });
+    connect(&m_pullTimer, &QTimer::timeout, this, &CloudSync::tick);
 
     m_pushTimer.setSingleShot(true);
     connect(&m_pushTimer, &QTimer::timeout, this, &CloudSync::push);
@@ -60,12 +65,21 @@ bool CloudSync::isConfigured()
         && !QString::fromLatin1(SupabaseConfig::key).startsWith(QLatin1String("YOUR-"));
 }
 
+bool CloudSync::accountActive() const
+{
+    return m_account && m_account->signedIn();
+}
+
 void CloudSync::start()
 {
     if (!isConfigured()) {
         emit logMessage(QStringLiteral("Supabase: not configured (supabaseconfig.h)"));
         return;
     }
+    if (m_started) {
+        return;
+    }
+    m_started = true;
 
     m_lastRemoteId = m_store->syncValue(QString::fromLatin1(lastRemoteIdKey)).toLongLong();
     m_latestInsertedAt = QDateTime::fromString(m_store->syncValue(QString::fromLatin1(latestInsertedAtKey)),
@@ -74,15 +88,52 @@ void CloudSync::start()
                                            Qt::ISODateWithMs);
     refreshCounts();
     m_pullTimer.start();
-    pull();
+    tick();
     push();
+}
+
+void CloudSync::stop()
+{
+    m_started = false;
+    m_pullTimer.stop();
+    m_pushTimer.stop();
+    ++m_generation;
+    m_ownersKnown = false;
+    m_backfillDevice.clear();
+}
+
+void CloudSync::resetSyncState()
+{
+    ++m_generation;
+    m_lastRemoteId = 0;
+    m_latestInsertedAt = QDateTime();
+    m_recheckFloor = QDateTime();
+    m_pullSent = false;
+    m_ownersKnown = false;
+    m_backfillDevice.clear();
+    QString errorMessage;
+    for (const auto key : {lastRemoteIdKey, latestInsertedAtKey, recheckFloorKey}) {
+        if (!m_store->setSyncValue(QString::fromLatin1(key), QString(), &errorMessage)) {
+            emit logMessage(errorMessage);
+        }
+    }
+    if (!m_store->clearOwnedDevices(&errorMessage)) {
+        emit logMessage(errorMessage);
+    }
+}
+
+void CloudSync::refreshOwners()
+{
+    if (m_started && accountActive()) {
+        fetchOwners();
+    }
 }
 
 void CloudSync::scheduleUpload()
 {
     refreshCounts();
     // Não encurta a espera após uma falha; senão, envia logo.
-    if (isConfigured() && !m_pushing && !m_pushTimer.isActive()) {
+    if (m_started && isConfigured() && !m_pushing && !m_pushTimer.isActive()) {
         m_pushTimer.start(uploadDelayMs);
     }
 }
@@ -100,32 +151,216 @@ void CloudSync::localReadingsDeleted()
             emit logMessage(errorMessage);
         }
     }
-    ++m_pullGeneration;
+    ++m_generation;
+    m_backfillDevice.clear();   // a página em andamento é descartada: recomeça na próxima volta
     refreshCounts();
 }
 
 QNetworkRequest CloudSync::request(const QString &pathAndQuery) const
 {
-    QNetworkRequest request(QUrl(QString::fromLatin1(SupabaseConfig::url) + pathAndQuery));
-    const QByteArray key(SupabaseConfig::key);
-    request.setRawHeader("apikey", key);
-    // Chaves anon antigas são JWT e vão também em Authorization; as novas
-    // sb_publishable_ só podem ir como apikey.
-    if (!key.startsWith("sb_")) {
-        request.setRawHeader("Authorization", "Bearer " + key);
+    return m_account->apiRequest(pathAndQuery);
+}
+
+// A cada 10 s: placas da conta, linhas novas e histórico pendente.
+void CloudSync::tick()
+{
+    if (!accountActive()) {
+        pull();
+        return;
     }
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    request.setTransferTimeout(requestTimeoutMs);
-    return request;
+    fetchOwners();
+    if (m_ownersKnown) {
+        pull();
+        startBackfill();
+    }
+}
+
+void CloudSync::handleReadError(QNetworkReply *reply, const QString &what)
+{
+    const int status = httpStatus(reply);
+    emit logMessage(QStringLiteral("Supabase: %1 failed - %2 %3").arg(what, reply->errorString(),
+                                                                     QString::fromUtf8(reply->readAll())));
+    if (status == 0) {
+        setOnline(false);                       // sem internet / servidor inalcançável
+    } else if (status == 401 && accountActive()) {
+        setOnline(true);
+        m_account->tokenRejected();             // token vencido: renova, a próxima volta pede de novo
+    } else {
+        setOnline(true);                        // alcançado, mas recusou (chave, tabela...)
+        setPullError(QStringLiteral("HTTP %1").arg(status));
+    }
+}
+
+// ── Placas da conta ────────────────────────────────────────────────────────
+void CloudSync::fetchOwners()
+{
+    if (m_fetchingOwners) {
+        return;
+    }
+    m_fetchingOwners = true;
+    // O Supabase devolve só as linhas da própria conta.
+    QNetworkReply *reply = m_network.get(request(QStringLiteral("/rest/v1/device_owners?select=device_id")));
+    const int generation = m_generation;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation]() {
+        onOwnersFinished(reply, generation);
+    });
+}
+
+void CloudSync::onOwnersFinished(QNetworkReply *reply, int generation)
+{
+    reply->deleteLater();
+    m_fetchingOwners = false;
+    if (generation != m_generation || !accountActive()) {
+        return;
+    }
+    if (reply->error() != QNetworkReply::NoError) {
+        handleReadError(reply, QStringLiteral("owners"));
+        return;
+    }
+    setOnline(true);
+
+    QSet<QString> owned;
+    const QJsonArray rows = QJsonDocument::fromJson(reply->readAll()).array();
+    for (const QJsonValue &row : rows) {
+        owned.insert(row.toObject().value(QStringLiteral("device_id")).toString());
+    }
+
+    QList<SensorReadingStore::OwnedDevice> stored;
+    QString errorMessage;
+    if (!m_store->ownedDevices(&stored, &errorMessage)) {
+        emit logMessage(errorMessage);
+        return;
+    }
+    QSet<QString> known;
+    for (const SensorReadingStore::OwnedDevice &device : std::as_const(stored)) {
+        known.insert(device.deviceId);
+    }
+
+    // Antes do primeiro download desta sincronização (cursor no zero), o
+    // download normal já traz tudo das placas que a conta tem agora; uma
+    // placa que entra depois precisa do histórico à parte.
+    const bool coveredByPull = m_lastRemoteId == 0 && !m_pullSent;
+    QStringList added;
+    QStringList removed;
+    for (const QString &deviceId : std::as_const(owned)) {
+        if (!known.contains(deviceId)) {
+            if (!m_store->setOwnedDevice(deviceId, coveredByPull, &errorMessage)) {
+                emit logMessage(errorMessage);
+                return;
+            }
+            added.append(deviceId);
+        }
+    }
+    for (const QString &deviceId : std::as_const(known)) {
+        if (!owned.contains(deviceId)) {
+            if (!m_store->removeOwnedDevice(deviceId, &errorMessage)) {
+                emit logMessage(errorMessage);
+                return;
+            }
+            removed.append(deviceId);
+            if (m_backfillDevice == deviceId) {
+                m_backfillDevice.clear();
+                ++m_generation;   // descarta a página de histórico em andamento
+            }
+        }
+    }
+    added.sort();
+    removed.sort();
+    if (!added.isEmpty() || !removed.isEmpty()) {
+        emit logMessage(QStringLiteral("Supabase: account boards - added %1, removed %2")
+                            .arg(added.join(QLatin1Char(',')), removed.join(QLatin1Char(','))));
+    }
+
+    const bool first = !m_ownersKnown;
+    m_ownersKnown = true;
+    emit ownersRefreshed(added, removed);
+    if (first) {
+        pull();
+    }
+    startBackfill();
+}
+
+// ── Histórico de uma placa que entrou na conta ─────────────────────────────
+void CloudSync::startBackfill()
+{
+    if (!m_backfillDevice.isEmpty() || !m_ownersKnown || !accountActive()) {
+        return;
+    }
+    QList<SensorReadingStore::OwnedDevice> owned;
+    QString errorMessage;
+    if (!m_store->ownedDevices(&owned, &errorMessage)) {
+        emit logMessage(errorMessage);
+        return;
+    }
+    for (const SensorReadingStore::OwnedDevice &device : std::as_const(owned)) {
+        if (!device.historyComplete) {
+            m_backfillDevice = device.deviceId;
+            m_backfillCursor = 0;
+            backfillPage();
+            return;
+        }
+    }
+}
+
+void CloudSync::backfillPage()
+{
+    const QString query = readingColumns
+                          + QStringLiteral("&device_id=eq.")
+                          + QString::fromLatin1(QUrl::toPercentEncoding(m_backfillDevice))
+                          + QStringLiteral("&id=gt.%1&order=id.asc&limit=%2").arg(m_backfillCursor).arg(pageSize);
+    QNetworkReply *reply = m_network.get(request(QStringLiteral("/rest/v1/readings?") + query));
+    const int generation = m_generation;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation]() {
+        onBackfillFinished(reply, generation);
+    });
+}
+
+void CloudSync::onBackfillFinished(QNetworkReply *reply, int generation)
+{
+    reply->deleteLater();
+    if (generation != m_generation || m_backfillDevice.isEmpty()) {
+        if (generation == m_generation) {
+            m_backfillDevice.clear();
+        }
+        return;   // a placa saiu da conta, ou a conta mudou: a próxima volta recomeça
+    }
+    if (reply->error() != QNetworkReply::NoError) {
+        m_backfillDevice.clear();   // tenta de novo na próxima volta, do começo
+        handleReadError(reply, QStringLiteral("history download"));
+        return;
+    }
+    setOnline(true);
+
+    const QJsonArray rows = QJsonDocument::fromJson(reply->readAll()).array();
+    QDateTime ignored;
+    const QList<SensorPayload> readings = readingsFromRows(rows, &m_backfillCursor, &ignored);
+    if (!readings.isEmpty()) {
+        emit readingsReceived(readings);
+    }
+    if (rows.size() == pageSize) {
+        backfillPage();
+        return;
+    }
+
+    const QString deviceId = m_backfillDevice;
+    m_backfillDevice.clear();
+    QString errorMessage;
+    if (!m_store->setOwnedDevice(deviceId, true, &errorMessage)) {
+        emit logMessage(errorMessage);
+        return;
+    }
+    emit logMessage(QStringLiteral("Supabase: history of %1 downloaded").arg(deviceId));
+    startBackfill();
 }
 
 // ── Baixar: linhas novas no Supabase desde a última vista ──────────────────
 void CloudSync::pull(bool continuation)
 {
-    if (m_pulling) {
+    if (m_pulling || (accountActive() && !m_ownersKnown)) {
         return;
     }
     m_pulling = true;
+    m_pullSent = true;
 
     // Linhas novas pelo id; na primeira página, confere também a janela recente.
     QString filter = QStringLiteral("id=gt.%1").arg(m_lastRemoteId);
@@ -140,59 +375,27 @@ void CloudSync::pull(bool continuation)
         filter = QStringLiteral("or=") + QString::fromLatin1(QUrl::toPercentEncoding(orFilter));
     }
 
-    const QString query =
-        QStringLiteral("select=id,device_id,device_name,recorded_at,temperature,humidity,boot,seq,inserted_at")
-        + QLatin1Char('&') + filter
-        + QStringLiteral("&order=id.asc&limit=%1").arg(pageSize);
+    const QString query = readingColumns + QLatin1Char('&') + filter
+                          + QStringLiteral("&order=id.asc&limit=%1").arg(pageSize);
 
     QNetworkReply *reply = m_network.get(request(QStringLiteral("/rest/v1/readings?") + query));
-    const int generation = m_pullGeneration;
+    const int generation = m_generation;
     connect(reply, &QNetworkReply::finished, this, [this, reply, generation]() {
         onPullFinished(reply, generation);
     });
 }
 
-void CloudSync::onPullFinished(QNetworkReply *reply, int generation)
+QList<SensorPayload> CloudSync::readingsFromRows(const QJsonArray &rows, qint64 *lastId, QDateTime *latestInsertedAt)
 {
-    reply->deleteLater();
-    m_pulling = false;
-
-    if (generation != m_pullGeneration) {
-        return;   // pedido antes de uma limpeza local: o próximo download pede de novo
-    }
-
-    if (reply->error() != QNetworkReply::NoError) {
-        const int status = httpStatus(reply);
-        const QString detail = QStringLiteral("%1 %2").arg(reply->errorString(),
-                                                           QString::fromUtf8(reply->readAll()));
-        emit logMessage(QStringLiteral("Supabase: pull failed - %1").arg(detail));
-        if (status == 0) {
-            setOnline(false);                       // sem internet / servidor inalcançável
-        } else {
-            setOnline(true);                        // alcançado, mas recusou (chave, tabela...)
-            setPullError(QStringLiteral("HTTP %1").arg(status));
-        }
-        return;
-    }
-    setOnline(true);
-    setPullError(QString());
-
-    const QJsonArray rows = QJsonDocument::fromJson(reply->readAll()).array();
-    if (rows.isEmpty()) {
-        return;
-    }
-
     QList<SensorPayload> readings;
     readings.reserve(rows.size());
-    qint64 lastId = m_lastRemoteId;
-    QDateTime latestInsertedAt = m_latestInsertedAt;
     for (const QJsonValue &value : rows) {
         const QJsonObject row = value.toObject();
-        lastId = std::max(lastId, static_cast<qint64>(row.value(QStringLiteral("id")).toDouble()));
+        *lastId = std::max(*lastId, static_cast<qint64>(row.value(QStringLiteral("id")).toDouble()));
         const QDateTime insertedAt = QDateTime::fromString(row.value(QStringLiteral("inserted_at")).toString(),
                                                            Qt::ISODateWithMs);
-        if (insertedAt.isValid() && (!latestInsertedAt.isValid() || insertedAt > latestInsertedAt)) {
-            latestInsertedAt = insertedAt;
+        if (insertedAt.isValid() && (!latestInsertedAt->isValid() || insertedAt > *latestInsertedAt)) {
+            *latestInsertedAt = insertedAt;
         }
 
         SensorPayload reading;
@@ -209,6 +412,33 @@ void CloudSync::onPullFinished(QNetworkReply *reply, int generation)
                                                    Qt::ISODateWithMs).toSecsSinceEpoch();
         readings.append(reading);
     }
+    return readings;
+}
+
+void CloudSync::onPullFinished(QNetworkReply *reply, int generation)
+{
+    reply->deleteLater();
+    m_pulling = false;
+
+    if (generation != m_generation) {
+        return;   // pedido antes de uma limpeza local / troca de conta: o próximo download pede de novo
+    }
+
+    if (reply->error() != QNetworkReply::NoError) {
+        handleReadError(reply, QStringLiteral("pull"));
+        return;
+    }
+    setOnline(true);
+    setPullError(QString());
+
+    const QJsonArray rows = QJsonDocument::fromJson(reply->readAll()).array();
+    if (rows.isEmpty()) {
+        return;
+    }
+
+    qint64 lastId = m_lastRemoteId;
+    QDateTime latestInsertedAt = m_latestInsertedAt;
+    const QList<SensorPayload> readings = readingsFromRows(rows, &lastId, &latestInsertedAt);
 
     emit readingsReceived(readings);   // guardadas (duplicatas ignoradas) antes de o cursor andar
 
@@ -231,7 +461,7 @@ void CloudSync::onPullFinished(QNetworkReply *reply, int generation)
 // ── Enviar: registros do Bluetooth que o Supabase ainda não tem ────────────
 void CloudSync::push()
 {
-    if (m_pushing || !isConfigured()) {
+    if (m_pushing || !m_started || !isConfigured()) {
         return;
     }
 
@@ -294,7 +524,7 @@ void CloudSync::onPushFinished(QNetworkReply *reply, const QList<qint64> &localI
         m_batchLimit = std::min(uploadBatch, m_batchLimit * 2);
         m_pushRetryMs = retryBaseMs;
         refreshCounts();
-        if (m_pendingCount > 0) {
+        if (m_pendingCount > 0 && m_started) {
             m_pushTimer.start(0);   // há mais
         }
         return;
@@ -304,6 +534,9 @@ void CloudSync::onPushFinished(QNetworkReply *reply, const QList<qint64> &localI
     emit logMessage(QStringLiteral("Supabase: upload of %1 record(s) failed - %2 %3")
                         .arg(localIds.size())
                         .arg(reply->errorString(), QString::fromUtf8(reply->readAll())));
+    if (!m_started) {
+        return;
+    }
 
     if (status == 0) {
         // Sem internet: tenta de novo quando o servidor voltar (ou após a espera).
@@ -313,6 +546,13 @@ void CloudSync::onPushFinished(QNetworkReply *reply, const QList<qint64> &localI
         return;
     }
     setOnline(true);
+
+    if (status == 401 && accountActive()) {
+        // Token vencido: não é culpa dos registros. Renova e tenta logo depois.
+        m_account->tokenRejected();
+        m_pushTimer.start(uploadDelayMs * 5);
+        return;
+    }
 
     const bool dataRefused = status >= 400 && status < 500 && status != 408 && status != 429;
     if (!dataRefused) {
@@ -344,14 +584,13 @@ void CloudSync::retryPushLater()
     m_pushRetryMs = std::min(m_pushRetryMs * 2, retryMaxMs);
 }
 
-// ── Apagar: leituras removidas do Supabase (senha de administrador) ────────
-void CloudSync::deleteRemote(const QString &adminPassword, const QString &deviceId, const QDateTime &before)
+// ── Apagar: leituras removidas do Supabase (só das placas da conta) ────────
+void CloudSync::deleteRemote(const QString &deviceId, const QDateTime &before)
 {
     if (m_deleting) {
         return;
     }
     m_deleting = true;
-    m_deletePassword = adminPassword;
     m_deleteDeviceId = deviceId;
     m_deleteBefore = before;
     m_deletedCount = 0;
@@ -361,7 +600,6 @@ void CloudSync::deleteRemote(const QString &adminPassword, const QString &device
 void CloudSync::deleteRemoteBatch()
 {
     QJsonObject args;
-    args.insert(QStringLiteral("admin_password"), m_deletePassword);
     args.insert(QStringLiteral("target_device_id"), m_deleteDeviceId.isEmpty()
                                                         ? QJsonValue(QJsonValue::Null)
                                                         : QJsonValue(m_deleteDeviceId));
@@ -382,7 +620,6 @@ void CloudSync::onDeleteBatchFinished(QNetworkReply *reply)
 
     const auto finish = [this](DeleteResult result, int status = 0) {
         m_deleting = false;
-        m_deletePassword.clear();
         emit remoteDeleteFinished(result, m_deletedCount, status);
     };
 
@@ -407,17 +644,20 @@ void CloudSync::onDeleteBatchFinished(QNetworkReply *reply)
     }
 
     const int status = httpStatus(reply);
-    // Corpo de erro do PostgREST: {"code": "28P01", "message": ...}
+    // Corpo de erro do PostgREST: {"code": "BD001", "message": ...}
     const QString code = QJsonDocument::fromJson(body).object().value(QStringLiteral("code")).toString();
     emit logMessage(QStringLiteral("Supabase: delete failed - %1 %2").arg(reply->errorString(),
                                                                          QString::fromUtf8(body)));
     if (status == 0) {
         setOnline(false);
         finish(DeleteResult::Offline);
-    } else if (code == QLatin1String("28P01")) {
-        finish(DeleteResult::WrongPassword);
-    } else if (code == QLatin1String("28000")) {
-        finish(DeleteResult::PasswordNotSet);
+    } else if (code == QLatin1String("BD001")) {
+        finish(DeleteResult::NotOwner);
+    } else if (code == QLatin1String("28000") || status == 401) {
+        if (status == 401 && accountActive()) {
+            m_account->tokenRejected();
+        }
+        finish(DeleteResult::NotSignedIn);
     } else if (code == QLatin1String("PGRST202")) {   // função não encontrada
         finish(DeleteResult::NotInstalled);
     } else {
@@ -435,7 +675,7 @@ void CloudSync::setOnline(bool online)
     emit stateChanged();
 
     // De volta online após falha de rede: envia o que acumulou.
-    if (online && m_pushWaitsForNetwork && m_pendingCount > 0 && !m_pushing) {
+    if (online && m_started && m_pushWaitsForNetwork && m_pendingCount > 0 && !m_pushing) {
         m_pushWaitsForNetwork = false;
         m_pushRetryMs = retryBaseMs;
         m_pushTimer.start(uploadDelayMs);

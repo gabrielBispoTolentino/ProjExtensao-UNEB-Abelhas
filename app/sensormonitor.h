@@ -1,5 +1,7 @@
 #pragma once
 
+#include "account.h"
+#include "boardowners.h"
 #include "cloudsync.h"
 #include "outsideweather.h"
 #include "sensorreadingstore.h"
@@ -11,12 +13,19 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QMap>
+#include <QSet>
 #include <QUrl>
 #include <QVariantList>
 
 // Junta as leituras do Supabase (via CloudSync) e das placas por perto (via
 // Bluetooth), mantém o banco local - espelho do Supabase mais os registros do
 // Bluetooth ainda não enviados - e entrega ao QML a mais recente de cada placa.
+//
+// Tudo depende da conta (Account): sem ela, nada sincroniza nem procura
+// placas. A lista mostra as placas da conta e, para poder adicioná-las, as
+// placas conectadas por Bluetooth que ainda não são dela (owned: false).
+// Ao sair da conta ou entrar com outra, o que veio da nuvem é apagado deste
+// aparelho; os registros do Bluetooth ainda não enviados ficam, para subir.
 class SensorMonitor : public QObject
 {
     Q_OBJECT
@@ -36,6 +45,8 @@ public:
     explicit SensorMonitor(QObject *parent = nullptr);
 
     void start(const QString &databasePath);
+    Account *account() { return &m_account; }
+    BoardOwners *boardOwners() { return &m_owners; }
 #ifdef HAVE_QT_BLUETOOTH
     BleSensorClient *bleClient() { return &m_bleClient; }
 #endif
@@ -49,8 +60,7 @@ public:
     // olderThanDays (0 = todas), neste aparelho e/ou no Supabase.
     // localDataCount: {count, pending (nunca enviados)} neste aparelho.
     Q_INVOKABLE QVariantMap localDataCount(const QString &deviceId, int olderThanDays);
-    Q_INVOKABLE void cleanData(const QString &deviceId, int olderThanDays, bool local, bool cloud,
-                               const QString &adminPassword);
+    Q_INVOKABLE void cleanData(const QString &deviceId, int olderThanDays, bool local, bool cloud);
     Q_INVOKABLE void clearCleanupMessage();
 
     // Exportação: leituras de uma placa ("" = todas) das últimas rangeHours
@@ -87,8 +97,18 @@ private slots:
     void handleBleDevicesChanged();
     void handleCloudReadings(const QList<SensorPayload> &readings);
     void handleRemoteDeleteFinished(CloudSync::DeleteResult result, qint64 deleted, int httpStatus);
+    void handleOwnersRefreshed(const QStringList &added, const QStringList &removed);
+    void handleSignedInChanged();
 
 private:
+    // Serviços que só rodam com a conta aberta (nuvem, Bluetooth, clima).
+    void startServices();
+    // Outra conta neste aparelho: apaga o que veio da nuvem e recomeça a sincronização.
+    void prepareForAccount();
+    void forgetCloudData();
+    void loadOwnedDevices();
+    bool isVisible(const QString &deviceId) const;
+    bool isNearby(const QString &deviceId) const;
     // Apaga localmente as leituras da limpeza em curso; *deleted, ou false + mensagem.
     bool deleteLocalReadings(int *deleted, QString *errorMessage);
     void finishCleanup(const QString &message, bool failed);
@@ -99,6 +119,8 @@ private:
 
     QMap<QString, StoredSensorReading> m_devices;   // leitura mais recente de cada placa
     QMap<QString, QString> m_deviceSources;         // deviceId -> "CLOUD" / "BLE"
+    QSet<QString> m_owned;                          // placas da conta (cópia local)
+    QMap<QString, QString> m_bleDevices;            // conexão Bluetooth -> deviceId
     // Temperatura mín./máx. dos registros das últimas 24 h, por placa (a faixa
     // de cada cartão). Atualizada quando chega um registro, não a cada valor ao vivo.
     struct TemperatureRange { double min = 0.0; double max = 0.0; };
@@ -115,13 +137,17 @@ private:
     };
     QMap<QString, DumpState> m_dumps;
     int dumpReceivedTotal() const;
+    Account m_account;
     SensorReadingStore m_store;
     CloudSync m_cloud;
+    BoardOwners m_owners;
     OutsideWeather m_weather;
 #ifdef HAVE_QT_BLUETOOTH
     BleSensorClient m_bleClient;
 #endif
     QString m_status;   // última mensagem do log (não repete a mesma)
+    bool m_storeOpen = false;
+    bool m_servicesStarted = false;
 
     // Limpeza em andamento (primeiro a parte da nuvem, depois a local).
     bool m_cleaning = false;

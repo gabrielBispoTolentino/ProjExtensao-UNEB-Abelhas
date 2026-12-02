@@ -32,6 +32,10 @@ endif()
 
 qt_add_executable(appBeeDuino
     main.cpp
+    account.cpp
+    account.h
+    boardowners.cpp
+    boardowners.h
     legacydata.cpp
     legacydata.h
     appupdater.cpp
@@ -78,6 +82,8 @@ qt_add_qml_module(appBeeDuino
         DevicePage.qml
         DataCleanupPage.qml
         DataExportPage.qml
+        LoginPage.qml
+        BoardOwnersPage.qml
         WeatherLocationPage.qml
         SensorChart.qml
         GlyphIcon.qml

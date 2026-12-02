@@ -19,6 +19,16 @@ chamava *Abelhas Petterson*.
 
 **App**
 
+- Conta com e-mail e senha: antes de qualquer coisa, a pessoa entra ou cria
+  a conta (com um código de confirmação enviado por e-mail, e "Esqueci minha
+  senha" também por código). O app guarda a sessão e abre já na conta, mesmo
+  sem internet.
+- Cada placa tem um ou mais donos, e cada conta só vê as placas de que é
+  dona. Uma placa entra na conta pelo Bluetooth (perto dela, tocar em
+  **Adicionar à minha conta**) ou porque outro dono adicionou a conta pelo
+  e-mail, em **Donos da placa**. Todos os donos veem os mesmos dados,
+  inclusive os de antes de entrarem, e têm os mesmos direitos: adicionar e
+  remover donos, sair da placa e apagar os dados dela na nuvem.
 - Lista das colmeias com temperatura e umidade em tempo real.
 - Faixa das últimas 24 h de cada colmeia: mostra se ela está mais quente ou
   mais fria que no resto do dia.
@@ -44,8 +54,8 @@ chamava *Abelhas Petterson*.
   notificação fecha o app.
 - Ferramentas da placa por Bluetooth: configurar o Wi-Fi (com lista das redes
   que a placa enxerga), renomear, mudar o intervalo de registro e reiniciar.
-- Limpar dados deste aparelho e/ou da nuvem, por colmeia e por período (apagar
-  na nuvem exige a senha de administrador).
+- Limpar dados deste aparelho e/ou da nuvem, por colmeia e por período (na
+  nuvem, só das placas da conta).
 - Atualização automática: ao abrir, o app procura uma versão nova nesta página
   de Releases e pergunta se quer atualizar.
 
@@ -88,8 +98,8 @@ Baixe a versão mais recente na página de
   abertura, permita o Bluetooth (e a localização, no Android 11 ou anterior)
   e as notificações.
 
-O app já vem ligado ao banco do projeto: as colmeias aparecem assim que as
-placas enviam leituras.
+O app já vem ligado ao banco do projeto. Na primeira abertura, crie a sua
+conta (ou entre com ela) e adicione as suas placas (ver **Primeiro uso**).
 
 ### Atualizações
 
@@ -192,13 +202,18 @@ Só é preciso para criar um banco novo; o repositório já usa o do projeto.
 1. Crie um projeto em [supabase.com](https://supabase.com).
 2. No painel, abra **SQL Editor → New query**, cole o conteúdo de
    `supabase/schema.sql` e clique em **Run**.
-3. Defina a senha de administrador (usada para apagar dados pelo app), no
-   mesmo SQL Editor:
-   ```sql
-   insert into private.admin_password (password_hash)
-   values (extensions.crypt('SUA-SENHA', extensions.gen_salt('bf', 10)))
-   on conflict (id) do update set password_hash = excluded.password_hash;
-   ```
+3. Contas (**Authentication**):
+   - em **Sign In / Providers**, deixe ligados **Email** e **Allow new users
+     to sign up**;
+   - **Confirm email** ligado (recomendado): o app pede o código que chega
+     por e-mail. Para o e-mail trazer o código, em **Emails → Templates**,
+     troque nos modelos **Confirm signup** e **Reset password** o link
+     (`{{ .ConfirmationURL }}`) por `{{ .Token }}`, ex.:
+     `<p>Seu código do BeeDuino: <b>{{ .Token }}</b></p>`. Desligado, a conta
+     abre na hora, sem código;
+   - o envio de e-mails embutido do Supabase só manda poucos e-mails por hora
+     e serve para testes; com muita gente criando conta, configure um SMTP
+     próprio em **Emails → SMTP Settings**.
 4. Em **Project Settings → API**, copie a URL do projeto e a chave pública
    (*publishable* / *anon*, nunca a *service_role*) para
    `app/supabaseconfig.h` e para `SUPABASE_URL` / `SUPABASE_KEY` no
@@ -230,10 +245,28 @@ queda de energia antes de o celular ou o Wi-Fi acertarem o relógio.
 
 ### 4. Primeiro uso
 
-1. Ligue a placa e abra o app perto dela, com o Bluetooth ligado.
-2. No menu do app, use **Configurar Wi-Fi**, escolha a rede e digite a senha.
-3. Sem o app, também dá para conectar o celular ao Wi-Fi **Colmeia-Setup**:
+1. Abra o app e crie a sua conta (ou entre com ela).
+2. Ligue a placa e fique perto dela com o Bluetooth ligado. Ela aparece na
+   lista de colmeias com o botão **Adicionar à minha conta**: toque nele. O
+   histórico que a placa já enviou para a nuvem aparece em seguida.
+3. No menu do app, use **Configurar Wi-Fi**, escolha a rede e digite a senha.
+4. Sem o app, também dá para conectar o celular ao Wi-Fi **Colmeia-Setup**:
    a página de configuração abre sozinha.
+5. Para outra pessoa ver a mesma colmeia: ela cria a conta dela no app, e
+   você abre a colmeia, toca em **Donos da placa** e adiciona o e-mail dela.
+   (Ou ela mesma adiciona a placa pelo Bluetooth, perto da colmeia.)
+
+**Placas instaladas antes das contas (até a versão 1.7.0):** os registros
+continuam na nuvem, mas ninguém os vê até a placa ter um dono. Adicione-a
+pelo Bluetooth como acima ou, sem ir até a colmeia, pelo SQL Editor do
+Supabase (a conta já precisa existir; o identificador é o MAC da placa sem
+`:`, mostrado na página do Wi-Fi **Colmeia-Setup**):
+
+```sql
+insert into public.device_owners (device_id, user_id)
+select 'A4CF12345678', id from auth.users where email = 'joao@exemplo.com'
+on conflict do nothing;
+```
 
 Alguns celulares Android não reconhecem a placa na busca do Bluetooth. Nesse
 caso, escolha-a na lista de aparelhos:
@@ -276,7 +309,8 @@ O banco local do app fica em
 Nenhum teste usa o banco real nem o Supabase de verdade.
 
 - **App** (`app/tests/`, Qt Test): leitura das mensagens da placa, banco
-  local, estatísticas, exportação, envio e download com um Supabase falso,
+  local, estatísticas, exportação, conta (entrar, criar com código, senha
+  esquecida, renovação do token), donos das placas, envio e download com um Supabase falso,
   recebimento do cartão SD pelo Bluetooth, atualizador, mudança da pasta de
   dados e todas as telas.
   ```sh
@@ -298,8 +332,8 @@ Nenhum teste usa o banco real nem o Supabase de verdade.
 
 - **Firmware:** um único arquivo, dividido em seções (configuração, Wi-Fi,
   cartão SD, Supabase, Bluetooth, relógio, `setup()` e `loop()`).
-- **App:** a parte em C++ cuida dos dados (`sensormonitor`, `cloudsync`,
-  `sensorreadingstore`, `outsideweather`, `blesensorclient`,
+- **App:** a parte em C++ cuida dos dados (`sensormonitor`, `account`,
+  `boardowners`, `cloudsync`, `sensorreadingstore`, `outsideweather`, `blesensorclient`,
   `boardcontrol`, `appupdater`, `androidbackground`, `legacydata`); as telas
   ficam nos arquivos `.qml`, com cores e tamanhos centralizados em
   `Theme.qml`.

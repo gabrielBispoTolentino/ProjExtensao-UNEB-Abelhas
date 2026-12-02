@@ -76,6 +76,25 @@ public:
     bool deleteReadings(const QString &deviceId, const QDateTime &before, int *deleted,
                         QString *errorMessage);
 
+    // Apaga as leituras que já estão na nuvem (ou que ela recusou) de uma
+    // placa, de todas (deviceId vazio) ou, com notOwned, das placas que não
+    // estão em owned_devices. Os registros ainda não enviados ficam, para
+    // subirem. Usado ao trocar de conta e quando uma placa sai da conta.
+    bool deleteSyncedReadings(const QString &deviceId, bool notOwned, int *deleted, QString *errorMessage);
+
+    // ── Placas da conta ────────────────────────────────────────────────────
+    // Cópia local da lista de placas da conta (device_owners no Supabase),
+    // para o app saber o que mostrar também sem internet. historyComplete:
+    // o histórico da placa já foi baixado inteiro.
+    struct OwnedDevice {
+        QString deviceId;
+        bool historyComplete = false;
+    };
+    bool ownedDevices(QList<OwnedDevice> *devices, QString *errorMessage) const;
+    bool setOwnedDevice(const QString &deviceId, bool historyComplete, QString *errorMessage);
+    bool removeOwnedDevice(const QString &deviceId, QString *errorMessage);
+    bool clearOwnedDevices(QString *errorMessage);
+
     // Tabelinha chave/valor do controle de sincronização (ex.: último id do Supabase).
     QString syncValue(const QString &key) const;
     bool setSyncValue(const QString &key, const QString &value, QString *errorMessage);

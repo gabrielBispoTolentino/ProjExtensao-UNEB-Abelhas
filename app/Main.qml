@@ -3,7 +3,8 @@ import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
 // Janela principal: faixa do topo, lista de colmeias, menu lateral e as
-// outras telas (carregadas sob demanda no Loader).
+// outras telas (carregadas sob demanda no Loader). Sem conta, só a tela de
+// entrada (LoginPage).
 Window {
     id: window
     width: 720
@@ -92,9 +93,16 @@ Window {
         currentPage = "device"
     }
 
+    // Voltar: dos donos para a placa; do resto, para a lista de colmeias.
+    function goBack() {
+        currentPage = currentPage === "owners" ? "device" : ""
+    }
+
     function pageTitle(pageName) {
         if (pageName === "device")
             return selectedDeviceName
+        if (pageName === "owners")
+            return "Donos da placa"
         for (const tool of tools.concat(dataTools)) {
             if (tool.page === pageName)
                 return tool.title
@@ -129,12 +137,23 @@ Window {
 
     // Botão voltar do Android: fecha o menu, depois sai da tela, depois fecha o app.
     onClosing: (close) => {
+        if (!account.signedIn)
+            return
         if (sideMenu.opened) {
             close.accepted = false
             sideMenu.close()
         } else if (currentPage !== "") {
             close.accepted = false
-            currentPage = ""
+            goBack()
+        }
+    }
+
+    // Saiu da conta (ou a sessão terminou): volta ao começo.
+    Connections {
+        target: account
+        function onSignedInChanged() {
+            window.currentPage = ""
+            sideMenu.close()
         }
     }
 
@@ -158,6 +177,14 @@ Window {
         DevicePage {
             deviceId: window.selectedDeviceId
             onOpenPageRequested: (pageName) => window.openPage(pageName)
+        }
+    }
+    Component {
+        id: ownersPage
+        BoardOwnersPage {
+            deviceId: window.selectedDeviceId
+            deviceName: window.selectedDeviceName
+            onLeftBoard: window.currentPage = ""
         }
     }
     Component { id: cleanupPage;  DataCleanupPage {} }
@@ -277,6 +304,7 @@ Window {
         anchors.fill: parent
         anchors.bottomMargin: page.safeBottom
         spacing: 0
+        visible: account.signedIn
 
         // ── Faixa do topo (cor de mel, como a abelha) ──────────────────────
         Rectangle {
@@ -302,7 +330,7 @@ Window {
                         implicitWidth: 40
                         implicitHeight: Theme.touch
                         Layout.leftMargin: -10
-                        onClicked: window.currentPage = ""
+                        onClicked: window.goBack()
                         background: Rectangle {
                             radius: Theme.radius
                             color: backButton.down ? Theme.honeyDeep : "transparent"
@@ -403,7 +431,7 @@ Window {
             // arrasto pela borda do Drawer falha em celulares com navegação por
             // gestos). Desligado nas estatísticas: lá o arrasto move a mira do gráfico.
             DragHandler {
-                enabled: window.isMobile && !sideMenu.opened && window.currentPage !== "device"
+                enabled: account.signedIn && window.isMobile && !sideMenu.opened && window.currentPage !== "device"
                 target: null
                 yAxis.enabled: false
                 onActiveTranslationChanged: {
@@ -423,10 +451,11 @@ Window {
                 Loader {
                     anchors.fill: parent
                     visible: active
-                    active: window.currentPage === "device"
+                    active: window.currentPage === "device" || window.currentPage === "owners"
                             || window.dataTools.some(t => t.page === window.currentPage)
                             || (window.hasBoardTools && window.currentPage !== "")
                     sourceComponent: window.currentPage === "device" ? devicePage
+                                   : window.currentPage === "owners" ? ownersPage
                                    : window.currentPage === "cleanup" ? cleanupPage
                                    : window.currentPage === "export" ? exportPage
                                    : window.currentPage === "weather" ? weatherPage
@@ -437,11 +466,30 @@ Window {
                                    : null
                 }
 
+                // Resultado de "Adicionar à minha conta" (ou de sair de uma
+                // placa), no topo da lista; some sozinho depois de um tempo.
+                MessageBanner {
+                    id: ownersBanner
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.topMargin: -window.gutter / 2
+                    visible: window.currentPage === "" && text !== ""
+                    text: boardOwners.message
+                    failed: boardOwners.failed
+                    busy: boardOwners.busy
+                }
+                Timer {
+                    running: window.currentPage === "" && boardOwners.message !== "" && !boardOwners.busy
+                    interval: 8000
+                    onTriggered: boardOwners.clearMessage()
+                }
+
                 // ── Lista de colmeias: uma linha por placa ─────────────────
                 ListView {
                     id: deviceList
                     anchors.fill: parent
-                    anchors.topMargin: -window.gutter / 2
+                    anchors.topMargin: ownersBanner.visible ? ownersBanner.height : -window.gutter / 2
                     visible: window.currentPage === ""
                     clip: true
                     model: sensorMonitor.devices
@@ -463,8 +511,10 @@ Window {
                         Accessible.name: modelData.name + ", " + window.number(modelData.tempDht, 1) + " graus, "
                                          + (isNaN(modelData.humidity) ? "umidade desconhecida"
                                             : "umidade " + window.number(modelData.humidity, 0) + " por cento")
-                                         + ". Abrir estatísticas"
-                        onClicked: window.openDevice(modelData.deviceId, modelData.name)
+                                         + (modelData.owned ? ". Abrir estatísticas" : ". Não está na sua conta")
+                        // Placa por perto que não é da conta: tocar oferece adicioná-la.
+                        onClicked: modelData.owned ? window.openDevice(modelData.deviceId, modelData.name)
+                                                   : window.askToClaim(modelData.deviceId, modelData.name)
 
                         background: Rectangle {
                             color: row.down ? Theme.honeyPale : "transparent"
@@ -496,6 +546,7 @@ Window {
                                     elide: Text.ElideRight
                                 }
                                 GlyphIcon {
+                                    visible: row.modelData.owned
                                     glyph: "chevron"
                                     size: 20
                                     color: Theme.inkSoft
@@ -549,10 +600,25 @@ Window {
                             RangeBand {
                                 Layout.fillWidth: true
                                 Layout.maximumWidth: 460
-                                visible: row.hasRange && !row.stale
+                                visible: row.hasRange && !row.stale && row.modelData.owned
                                 current: row.modelData.tempDht
                                 low: row.hasRange ? row.modelData.tempMin24h : 0
                                 high: row.hasRange ? row.modelData.tempMax24h : 0
+                            }
+
+                            // Conectada por Bluetooth, mas de outra conta (ou de ninguém).
+                            HelpText {
+                                visible: !row.modelData.owned
+                                text: "Esta placa está conectada por Bluetooth, mas não está na sua conta. "
+                                      + "Adicione-a para ver o histórico e guardar os dados dela."
+                            }
+                            ActionButton {
+                                visible: !row.modelData.owned
+                                Layout.topMargin: 4
+                                kind: "primary"
+                                enabled: !boardOwners.busy
+                                text: "Adicionar à minha conta"
+                                onClicked: window.askToClaim(row.modelData.deviceId, row.modelData.name)
                             }
                         }
                     }
@@ -566,14 +632,16 @@ Window {
 
                         Text {
                             Layout.fillWidth: true
-                            text: "Nenhuma colmeia ainda"
+                            text: "Nenhuma colmeia na sua conta ainda"
                             color: Theme.ink
                             font.pixelSize: Theme.lead
                             font.bold: true
                         }
                         HelpText {
-                            text: "As colmeias aparecem aqui assim que uma placa enviar leituras pela "
-                                  + "internet ou se conectar a este aparelho por Bluetooth."
+                            text: "Para adicionar uma placa, fique perto dela com o Bluetooth ligado: ela "
+                                  + "aparece aqui com o botão \"Adicionar à minha conta\". Se a placa já é "
+                                  + "de outra pessoa, ela também pode adicionar você pelo seu e-mail ("
+                                  + account.email + "), na tela da placa, em \"Donos da placa\"."
                         }
                     }
                 }
@@ -581,10 +649,54 @@ Window {
         }
     }
 
+    // ── Conta ──────────────────────────────────────────────────────────────
+    // Sem conta, só a tela de entrada (criada sob demanda, para senhas
+    // digitadas não ficarem na memória depois de entrar).
+    Loader {
+        anchors.fill: parent
+        active: !account.signedIn
+        visible: active
+        sourceComponent: LoginPage {
+            topInset: page.safeTop
+            bottomInset: page.safeBottom
+        }
+    }
+
+    // Placa conectada por Bluetooth que ainda não é da conta.
+    property string claimDeviceId: ""
+    property string claimDeviceName: ""
+    function askToClaim(deviceId, name) {
+        claimDeviceId = deviceId
+        claimDeviceName = name
+        claimDialog.open()
+    }
+    ConfirmDialog {
+        id: claimDialog
+        title: "Adicionar à sua conta?"
+        acceptText: "Adicionar"
+        message: "\"" + window.claimDeviceName + "\" passa a ser sua: você vê todos os dados dela, "
+                 + "inclusive os que ela já enviou para a nuvem, e pode adicionar outros donos. "
+                 + "Se ela já tem donos, eles continuam vendo tudo."
+        onAccepted: boardOwners.claim(window.claimDeviceId)
+    }
+
+    ConfirmDialog {
+        id: signOutDialog
+        title: "Sair da conta?"
+        acceptText: "Sair"
+        message: "Os dados baixados da nuvem são apagados deste aparelho (continuam na nuvem). "
+                 + "Para vê-los de novo, entre com a sua conta."
+                 + (sensorMonitor.cloudConnected ? ""
+                    : "\n\nRegistros recebidos por Bluetooth que ainda não subiram ficam guardados "
+                      + "e são enviados quando alguém entrar numa conta neste aparelho.")
+        onAccepted: account.signOut()
+    }
+
     // ── Menu lateral (abre pela direita) ───────────────────────────────────
     Drawer {
         id: sideMenu
         edge: Qt.RightEdge
+        interactive: account.signedIn
         width: Math.min(320, window.width * 0.85)
         height: window.height
         // Computador: só o botão ☰ abre (sem arrastos acidentais do mouse).
@@ -639,12 +751,36 @@ Window {
                 Layout.fillHeight: true
             }
 
-            // Versão do app e, se o GitHub tem uma mais nova, o botão para atualizar.
+            // Conta, versão do app e, se o GitHub tem uma mais nova, o botão para atualizar.
             ColumnLayout {
                 Layout.fillWidth: true
                 Layout.leftMargin: 20
                 Layout.rightMargin: 20
                 spacing: 8
+
+                Text {
+                    Layout.fillWidth: true
+                    text: "Conta"
+                    color: Theme.inkSoft
+                    font.pixelSize: Theme.small
+                    font.bold: true
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: account.email
+                    color: Theme.ink
+                    font.pixelSize: Theme.body
+                    elide: Text.ElideMiddle
+                }
+                ActionButton {
+                    Layout.fillWidth: true
+                    Layout.bottomMargin: 8
+                    text: "Sair da conta"
+                    onClicked: {
+                        sideMenu.close()
+                        signOutDialog.open()
+                    }
+                }
 
                 ActionButton {
                     Layout.fillWidth: true

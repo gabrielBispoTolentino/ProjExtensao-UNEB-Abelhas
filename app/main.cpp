@@ -54,6 +54,9 @@ int main(int argc, char *argv[])
     const QString dataDir = resolveDataDir();
 
     SensorMonitor sensorMonitor;
+    // Sessão da conta guardada ao lado do banco: o app abre já na conta (ou
+    // na tela de entrada, sem piscar a lista antes).
+    sensorMonitor.account()->load(QDir(dataDir).filePath(QStringLiteral("account.ini")));
 #ifdef HAVE_QT_BLUETOOTH
     // Ferramentas da placa por Bluetooth: Wi-Fi, nome, reinício... (null as esconde no QML).
     BoardControl boardControl(sensorMonitor.bleClient());
@@ -66,6 +69,8 @@ int main(int argc, char *argv[])
 
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("sensorMonitor"), &sensorMonitor);
+    engine.rootContext()->setContextProperty(QStringLiteral("account"), sensorMonitor.account());
+    engine.rootContext()->setContextProperty(QStringLiteral("boardOwners"), sensorMonitor.boardOwners());
     engine.rootContext()->setContextProperty(QStringLiteral("boardControl"), boardControlObject);
     engine.rootContext()->setContextProperty(QStringLiteral("outsideWeather"), sensorMonitor.outsideWeather());
     engine.rootContext()->setContextProperty(QStringLiteral("appUpdater"), &appUpdater);

@@ -8,6 +8,7 @@
 #include "sensorreadingstore.h"
 
 #include <QDateTime>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimeZone>
@@ -100,5 +101,23 @@ struct TempStore
         return count;
     }
 };
+
+// Conta de teste já aberta: grava a sessão no arquivo que Account::load()
+// lê, com o token valendo mais validSecs segundos (sem pedir nada à rede).
+inline const QString userId = QStringLiteral("11111111-2222-3333-4444-555555555555");
+
+inline void writeSession(const QString &path, qint64 validSecs = 3600,
+                         const QString &user = userId, const QString &email = QStringLiteral("joao@exemplo.com"))
+{
+    QSettings settings(path, QSettings::IniFormat);
+    settings.beginGroup(QStringLiteral("session"));
+    settings.setValue(QStringLiteral("access_token"), QStringLiteral("access-1"));
+    settings.setValue(QStringLiteral("refresh_token"), QStringLiteral("refresh-1"));
+    settings.setValue(QStringLiteral("expires_at"), QDateTime::currentSecsSinceEpoch() + validSecs);
+    settings.setValue(QStringLiteral("user_id"), user);
+    settings.setValue(QStringLiteral("email"), email);
+    settings.endGroup();
+    settings.sync();
+}
 
 } // namespace testutil

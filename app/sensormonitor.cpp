@@ -50,7 +50,9 @@ QDateTime cleanupCutoff(int olderThanDays)
 
 SensorMonitor::SensorMonitor(QObject *parent)
     : QObject(parent)
-    , m_cloud(&m_store, this)
+    , m_account(this)
+    , m_cloud(&m_store, &m_account, this)
+    , m_owners(&m_account, this)
     , m_weather(&m_store, this)
 #ifdef HAVE_QT_BLUETOOTH
     , m_bleClient(&m_store, this)
@@ -60,6 +62,13 @@ SensorMonitor::SensorMonitor(QObject *parent)
     connect(&m_cloud, &CloudSync::stateChanged, this, &SensorMonitor::connectionChanged);
     connect(&m_cloud, &CloudSync::logMessage, this, &SensorMonitor::logMessage);
     connect(&m_cloud, &CloudSync::remoteDeleteFinished, this, &SensorMonitor::handleRemoteDeleteFinished);
+    connect(&m_cloud, &CloudSync::ownersRefreshed, this, &SensorMonitor::handleOwnersRefreshed);
+    connect(&m_account, &Account::signedInChanged, this, &SensorMonitor::handleSignedInChanged);
+    connect(&m_account, &Account::signedInChanged, this, &SensorMonitor::connectionChanged);
+    connect(&m_account, &Account::logMessage, this, &SensorMonitor::logMessage);
+    connect(&m_owners, &BoardOwners::logMessage, this, &SensorMonitor::logMessage);
+    // Placa adicionada ou dono removido: confere as placas da conta na hora.
+    connect(&m_owners, &BoardOwners::ownershipChanged, &m_cloud, &CloudSync::refreshOwners);
 #ifdef HAVE_QT_BLUETOOTH
     connect(&m_bleClient, &BleSensorClient::statusChanged, this, &SensorMonitor::logMessage);
     connect(&m_bleClient, &BleSensorClient::rawMessageReceived, this, &SensorMonitor::handleBleMessage);
@@ -76,13 +85,154 @@ void SensorMonitor::start(const QString &databasePath)
         setStatus(errorMessage);
         return;
     }
+    m_storeOpen = true;
 
+    // Sem conta, o app só mostra a tela de entrada (handleSignedInChanged
+    // começa o resto depois de entrar).
+    if (m_account.signedIn()) {
+        prepareForAccount();
+    }
+    loadOwnedDevices();
     loadLatestReadings();
+    if (m_account.signedIn()) {
+        startServices();
+    }
+}
+
+void SensorMonitor::startServices()
+{
+    if (m_servicesStarted) {
+        m_cloud.start();
+        return;
+    }
+    m_servicesStarted = true;
     m_cloud.start();
     m_weather.start();
 #ifdef HAVE_QT_BLUETOOTH
     m_bleClient.start();
 #endif
+}
+
+// ── Conta ──────────────────────────────────────────────────────────────────
+namespace {
+constexpr auto accountKey = "account_user_id";
+}
+
+void SensorMonitor::handleSignedInChanged()
+{
+    if (!m_storeOpen) {
+        return;   // start() cuida disso
+    }
+    if (m_account.signedIn()) {
+        prepareForAccount();
+        loadOwnedDevices();
+        m_devices.clear();
+        m_ranges.clear();
+        loadLatestReadings();
+        emit devicesChanged();
+        startServices();
+        return;
+    }
+
+    // Saiu da conta: para de sincronizar e apaga o que veio da nuvem (num
+    // computador compartilhado, o próximo a usar não vê os dados). O
+    // Bluetooth continua guardando registros, que sobem na próxima conta.
+    m_cloud.stop();
+    forgetCloudData();
+    QString errorMessage;
+    if (!m_store.setSyncValue(QString::fromLatin1(accountKey), QString(), &errorMessage)) {
+        setStatus(errorMessage);
+    }
+}
+
+void SensorMonitor::prepareForAccount()
+{
+    const QString userId = m_account.userId();
+    if (m_store.syncValue(QString::fromLatin1(accountKey)) == userId) {
+        return;
+    }
+    // Outra conta (ou a primeira, vindo de uma versão sem contas, em que todo
+    // aparelho baixava todas as placas): recomeça do zero.
+    m_cloud.stop();
+    forgetCloudData();
+    QString errorMessage;
+    if (!m_store.setSyncValue(QString::fromLatin1(accountKey), userId, &errorMessage)) {
+        setStatus(errorMessage);
+    }
+}
+
+void SensorMonitor::forgetCloudData()
+{
+    QString errorMessage;
+    int deleted = 0;
+    if (!m_store.deleteSyncedReadings(QString(), false, &deleted, &errorMessage)) {
+        setStatus(errorMessage);
+    }
+    m_cloud.resetSyncState();
+    m_owned.clear();
+    m_devices.clear();
+    m_ranges.clear();
+    m_deviceSources.clear();
+    loadLatestReadings();
+    emit devicesChanged();
+}
+
+void SensorMonitor::loadOwnedDevices()
+{
+    QList<SensorReadingStore::OwnedDevice> owned;
+    QString errorMessage;
+    if (!m_store.ownedDevices(&owned, &errorMessage)) {
+        setStatus(errorMessage);
+        return;
+    }
+    m_owned.clear();
+    for (const SensorReadingStore::OwnedDevice &device : std::as_const(owned)) {
+        m_owned.insert(device.deviceId);
+    }
+}
+
+// A lista de placas da conta foi conferida no Supabase.
+void SensorMonitor::handleOwnersRefreshed(const QStringList &added, const QStringList &removed)
+{
+    loadOwnedDevices();
+
+    // Registros já enviados de placas que não são da conta (saíram dela, ou
+    // placas por perto cujos registros este aparelho só repassou) não ficam aqui.
+    int deleted = 0;
+    QString errorMessage;
+    if (!m_store.deleteSyncedReadings(QString(), true, &deleted, &errorMessage)) {
+        setStatus(errorMessage);
+    }
+
+    if (added.isEmpty() && removed.isEmpty() && deleted == 0) {
+        return;
+    }
+    for (const QString &deviceId : removed) {
+        if (!isNearby(deviceId)) {
+            m_devices.remove(deviceId);
+            m_deviceSources.remove(deviceId);
+        }
+        m_ranges.remove(deviceId);
+    }
+    for (const QString &deviceId : added) {
+        showLatestOf(deviceId, QString());   // o que já estava aqui (ex.: recebido por Bluetooth)
+    }
+    emit devicesChanged();
+}
+
+bool SensorMonitor::isNearby(const QString &deviceId) const
+{
+    for (const QString &id : m_bleDevices) {
+        if (id == deviceId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SensorMonitor::isVisible(const QString &deviceId) const
+{
+    return m_owned.contains(deviceId) || isNearby(deviceId);
 }
 
 bool SensorMonitor::cloudConnected() const
@@ -94,6 +244,9 @@ QString SensorMonitor::cloudStatusText() const
 {
     if (!CloudSync::isConfigured()) {
         return QStringLiteral("Nuvem não configurada");
+    }
+    if (!m_account.signedIn()) {
+        return QStringLiteral("Entre na sua conta para sincronizar");
     }
 
     const int pending = m_cloud.pendingCount();
@@ -173,7 +326,11 @@ QString SensorMonitor::backgroundStatusText() const
 
     if (CloudSync::isConfigured()) {
         const int pending = m_cloud.pendingCount();
-        if (pending == 0) {
+        if (!m_account.signedIn()) {
+            parts << (pending == 0 ? QStringLiteral("Entre na sua conta no BeeDuino")
+                                   : QStringLiteral("%1 para enviar (entre na sua conta no BeeDuino)")
+                                         .arg(recordsText(pending)));
+        } else if (pending == 0) {
             parts << QStringLiteral("Tudo enviado para a nuvem");
         } else if (cloudConnected()) {
             parts << QStringLiteral("Enviando %1 para a nuvem").arg(recordsText(pending));
@@ -201,11 +358,17 @@ bool SensorMonitor::blePermissionAnswered() const
 }
 
 // Uma entrada por placa, com a leitura mais recente. Usada pela lista no QML.
+// owned: a placa é da conta; senão, está conectada por Bluetooth e pode ser
+// adicionada.
 QVariantList SensorMonitor::devices() const
 {
     QVariantList list;
     for (const StoredSensorReading &r : m_devices) {
+        if (!isVisible(r.deviceId)) {
+            continue;
+        }
         QVariantMap entry;
+        entry.insert(QStringLiteral("owned"),      m_owned.contains(r.deviceId));
         entry.insert(QStringLiteral("deviceId"),   r.deviceId);
         entry.insert(QStringLiteral("name"),       r.deviceName.isEmpty() ? r.deviceId : r.deviceName);
         entry.insert(QStringLiteral("recordedAt"), r.recordedAt);
@@ -315,8 +478,7 @@ QVariantMap SensorMonitor::localDataCount(const QString &deviceId, int olderThan
     return {{QStringLiteral("count"), count}, {QStringLiteral("pending"), pending}};
 }
 
-void SensorMonitor::cleanData(const QString &deviceId, int olderThanDays, bool local, bool cloud,
-                              const QString &adminPassword)
+void SensorMonitor::cleanData(const QString &deviceId, int olderThanDays, bool local, bool cloud)
 {
     if (m_cleaning || (!local && !cloud)) {
         return;
@@ -329,9 +491,9 @@ void SensorMonitor::cleanData(const QString &deviceId, int olderThanDays, bool l
     m_cleanupFailed = false;
     emit cleanupChanged();
 
-    // Nuvem primeiro: se falhar (senha errada, offline), nada se perde aqui.
+    // Nuvem primeiro: se falhar (offline, placa de outra conta), nada se perde aqui.
     if (cloud) {
-        m_cloud.deleteRemote(adminPassword, deviceId, m_cleanupBefore);
+        m_cloud.deleteRemote(deviceId, m_cleanupBefore);
         return;
     }
 
@@ -358,12 +520,11 @@ void SensorMonitor::handleRemoteDeleteFinished(CloudSync::DeleteResult result, q
         case CloudSync::DeleteResult::Offline:
             reason = QStringLiteral("Sem conexão com a nuvem.");
             break;
-        case CloudSync::DeleteResult::WrongPassword:
-            reason = QStringLiteral("Senha de administrador incorreta.");
+        case CloudSync::DeleteResult::NotOwner:
+            reason = QStringLiteral("Esta placa não está na sua conta: só os donos apagam os dados dela na nuvem.");
             break;
-        case CloudSync::DeleteResult::PasswordNotSet:
-            reason = QStringLiteral("A senha de administrador ainda não foi definida no Supabase "
-                                    "(veja supabase/schema.sql).");
+        case CloudSync::DeleteResult::NotSignedIn:
+            reason = QStringLiteral("A sessão da conta precisou ser renovada. Tente de novo.");
             break;
         case CloudSync::DeleteResult::NotInstalled:
             reason = QStringLiteral("A limpeza ainda não foi instalada no Supabase: rode de novo o "
@@ -460,6 +621,11 @@ void SensorMonitor::handleBleMessage(const QString &key, const QByteArray &paylo
     }
     if (reading.deviceId.isEmpty()) {
         reading.deviceId = QStringLiteral("unknown");
+    }
+    // Placa conectada: aparece na lista mesmo se ainda não for da conta.
+    if (m_bleDevices.value(key) != reading.deviceId) {
+        m_bleDevices.insert(key, reading.deviceId);
+        emit devicesChanged();
     }
 
     if (!reading.recordFlag || !reading.hasRecordId()) {
@@ -573,6 +739,26 @@ void SensorMonitor::handleBleDevicesChanged()
 {
 #ifdef HAVE_QT_BLUETOOTH
     const QMap<QString, QString> ready = m_bleClient.readyDevices();
+    // Placa que desconectou e não é da conta sai da lista.
+    bool listChanged = false;
+    for (auto it = m_bleDevices.begin(); it != m_bleDevices.end();) {
+        if (ready.contains(it.key())) {
+            ++it;
+            continue;
+        }
+        const QString deviceId = it.value();
+        it = m_bleDevices.erase(it);
+        if (!isVisible(deviceId)) {
+            m_devices.remove(deviceId);
+            m_deviceSources.remove(deviceId);
+            m_ranges.remove(deviceId);
+        }
+        listChanged = true;
+    }
+    if (listChanged) {
+        emit devicesChanged();
+    }
+
     bool changed = false;
     for (auto it = m_dumps.begin(); it != m_dumps.end();) {
         if (ready.contains(it.key())) {

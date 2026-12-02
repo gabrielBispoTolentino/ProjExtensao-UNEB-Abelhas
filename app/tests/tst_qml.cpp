@@ -1,6 +1,8 @@
 // Carrega a janela principal (Main.qml) e abre cada tela, com um SensorMonitor
 // de verdade sobre um banco temporário com leituras: qualquer aviso ou erro
 // do QML (propriedade inexistente, TypeError, import quebrado) falha o teste.
+// Primeiro sem conta (só a tela de entrada, em cada passo), depois numa conta
+// dona das duas colmeias, com uma terceira placa por perto que não é dela.
 // Usa o módulo QML compilado pelo app (BEEDUINO_APP_BUILD_DIR), copiado para
 // uma pasta temporária sem a linha "prefer" do qmldir.
 
@@ -67,6 +69,7 @@ private slots:
         QFontDatabase::addApplicationFont(modules + "/BeeDuino/fonts/AtkinsonHyperlegible-Regular.ttf");
 
         // Uma segunda colmeia, vinda da nuvem sem umidade: o cartão mostra "–".
+        // As duas são da conta de teste, que já usava este aparelho.
         {
             SensorReadingStore store;
             QString error;
@@ -74,8 +77,12 @@ private slots:
             SensorPayload noHumidity = record(9, 1, 31.0, qQNaN(), secsAgo(30), QStringLiteral("AABBCCDDEEFF"));
             noHumidity.name = QStringLiteral("Sem umidade");
             QVERIFY(store.insertCloudReadings({noHumidity}, &error));
+            QVERIFY(store.setOwnedDevice(QStringLiteral("AABBCCDDEEFF"), true, &error));
+            QVERIFY(store.setOwnedDevice(deviceId, true, &error));
+            QVERIFY(store.setSyncValue(QStringLiteral("account_user_id"), userId, &error));
         }
         SensorMonitor monitor;
+        monitor.account()->load(dir.filePath("account.ini"));   // ainda sem sessão
         monitor.start(dir.filePath("sensor_readings.db"));
         // Uma colmeia com 2 dias de registros, para estatísticas e gráfico terem dados.
         for (int i = 0; i < 96; ++i) {
@@ -91,12 +98,51 @@ private slots:
         });
         engine.addImportPath(modules);
         engine.rootContext()->setContextProperty("sensorMonitor", &monitor);
+        engine.rootContext()->setContextProperty("account", monitor.account());
+        engine.rootContext()->setContextProperty("boardOwners", monitor.boardOwners());
         engine.rootContext()->setContextProperty("boardControl", static_cast<QObject *>(nullptr));
         engine.rootContext()->setContextProperty("outsideWeather", monitor.outsideWeather());
         engine.rootContext()->setContextProperty("appUpdater", &updater);
         engine.loadFromModule("BeeDuino", "Main");
         QVERIFY2(!engine.rootObjects().isEmpty(), qPrintable(problems.join('\n')));
         QObject *window = engine.rootObjects().first();
+        QTest::qWait(200);
+
+        // Sem conta: a tela de entrada, nos passos de criar conta e senha esquecida.
+        std::function<QQuickItem *(QQuickItem *, const char *)> findByType =
+            [&findByType](QQuickItem *item, const char *type) -> QQuickItem * {
+            if (QString::fromLatin1(item->metaObject()->className()).startsWith(QLatin1String(type))) return item;
+            for (QQuickItem *child : item->childItems()) {
+                if (QQuickItem *found = findByType(child, type)) return found;
+            }
+            return nullptr;
+        };
+        QQuickItem *contentItem = qobject_cast<QQuickWindow *>(window)->contentItem();
+        QQuickItem *login = findByType(contentItem, "LoginPage");
+        QVERIFY2(login, "login screen shown without an account");
+        for (const char *mode : {"signUp", "forgot", "signIn"}) {
+            login->setProperty("mode", QString::fromLatin1(mode));
+            QTest::qWait(100);
+        }
+        monitor.account()->signIn(QStringLiteral("sem-arroba"), QStringLiteral("x"));   // erro local, sem rede
+        QTest::qWait(100);
+        QVERIFY(!monitor.account()->errorMessage().isEmpty());
+
+        // Entra (sessão gravada, como na próxima abertura do app).
+        writeSession(dir.filePath("account.ini"));
+        monitor.account()->load(dir.filePath("account.ini"));
+        QTest::qWait(300);
+        QVERIFY2(!findByType(contentItem, "LoginPage"), "login screen gone after signing in");
+
+        // Uma placa por perto, conectada por Bluetooth, que não é da conta.
+        QMetaObject::invokeMethod(&monitor, "handleBleMessage", Q_ARG(QString, QStringLiteral("other")),
+                                  Q_ARG(QByteArray, recordLine(3, 1, 29.0, 55, secsAgo(10), QStringLiteral("CCCCCCCCCCCC"),
+                                                               QStringLiteral("Placa do vizinho"))));
+        const QVariantList devices = monitor.devices();
+        QCOMPARE(devices.size(), 3);
+        int notOwned = 0;
+        for (const QVariant &device : devices) notOwned += device.toMap().value("owned").toBool() ? 0 : 1;
+        QCOMPARE(notOwned, 1);
         QTest::qWait(200);
 
         // Lista de colmeias, cada ferramenta de dados e a tela da placa.
@@ -109,6 +155,10 @@ private slots:
         window->setProperty("selectedDeviceName", "Colmeia Teste");
         window->setProperty("currentPage", "device");
         QTest::qWait(600);
+        window->setProperty("currentPage", "owners");
+        QTest::qWait(300);
+        QVERIFY(QMetaObject::invokeMethod(window, "goBack"));
+        QCOMPARE(window->property("currentPage").toString(), QStringLiteral("device"));
         window->setProperty("currentPage", "");
         QTest::qWait(100);
 
@@ -123,6 +173,17 @@ private slots:
         };
         QVERIFY2(showsDash(qobject_cast<QQuickWindow *>(window)->contentItem()), "unknown humidity shown as a dash");
         QCOMPARE(window->property("title").toString(), QStringLiteral("BeeDuino"));
+
+        // Sair da conta: volta a tela de entrada e o que veio da nuvem sai daqui.
+        monitor.account()->signOut();
+        QTest::qWait(300);
+        QVERIFY(findByType(contentItem, "LoginPage"));
+        bool hasCloudBoard = false;
+        for (const QVariant &device : monitor.devices()) {
+            hasCloudBoard = hasCloudBoard || device.toMap().value("deviceId") == QStringLiteral("AABBCCDDEEFF");
+        }
+        QVERIFY2(!hasCloudBoard, "cloud data forgotten after signing out");
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 };
 

@@ -385,6 +385,54 @@ private slots:
         QVERIFY2(lines[1].startsWith("\"Colmeia; nova \"\"A\"\"\";"), lines[1].constData());
         QVERIFY2(lines[2].startsWith("\"Colmeia; nova \"\"A\"\"\";"), lines[2].constData());
     }
+
+    // ── Placas da conta ────────────────────────────────────────────────────
+    void ownedDevicesAreKept()
+    {
+        TempStore db;
+        QString error;
+        QVERIFY(db.store.setOwnedDevice("BBBBBBBBBBBB", false, &error));
+        QVERIFY(db.store.setOwnedDevice("AAAAAAAAAAAA", true, &error));
+        QVERIFY(db.store.setOwnedDevice("BBBBBBBBBBBB", true, &error));   // histórico baixado
+        QList<SensorReadingStore::OwnedDevice> owned;
+        QVERIFY(db.store.ownedDevices(&owned, &error));
+        QCOMPARE(owned.size(), 2);
+        QCOMPARE(owned[0].deviceId, QStringLiteral("AAAAAAAAAAAA"));
+        QVERIFY(owned[1].historyComplete);
+
+        QVERIFY(db.store.removeOwnedDevice("AAAAAAAAAAAA", &error));
+        QVERIFY(db.store.ownedDevices(&owned, &error));
+        QCOMPARE(owned.size(), 1);
+        QVERIFY(db.store.clearOwnedDevices(&error));
+        QVERIFY(db.store.ownedDevices(&owned, &error));
+        QVERIFY(owned.isEmpty());
+    }
+
+    void deleteSyncedKeepsPendingRecords()
+    {
+        // Ao trocar de conta: o que veio da nuvem sai, os registros do
+        // Bluetooth ainda não enviados ficam para subir.
+        TempStore db;
+        QString error;
+        const QString other = QStringLiteral("AABBCCDDEEFF");
+        QVERIFY(db.store.insertCloudReadings({record(1, 1, 30, 50, secsAgo(600)), record(1, 1, 30, 50, secsAgo(600), other)}, &error));
+        QVERIFY(db.store.insertReading(record(1, 2, 30, 50, secsAgo(60), other), false, nullptr, &error));
+        QCOMPARE(db.total(), 3);
+
+        // Só das placas que não são da conta.
+        QVERIFY(db.store.setOwnedDevice(deviceId, true, &error));
+        int deleted = 0;
+        QVERIFY(db.store.deleteSyncedReadings(QString(), true, &deleted, &error));
+        QCOMPARE(deleted, 1);
+        QCOMPARE(db.total(), 2);
+        QCOMPARE(db.pending(), 1);
+
+        // De todas.
+        QVERIFY(db.store.deleteSyncedReadings(QString(), false, &deleted, &error));
+        QCOMPARE(deleted, 1);
+        QCOMPARE(db.total(), 1);
+        QCOMPARE(db.pending(), 1);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestStore)

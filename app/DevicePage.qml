@@ -267,6 +267,12 @@ Item {
             width: flick.width
             spacing: 12
 
+            // Quem vê os dados desta placa (e compartilhar com outra conta).
+            ActionButton {
+                text: "Donos da placa"
+                onClicked: root.openPageRequested("owners")
+            }
+
             // Filtros acima do gráfico.
             Flow {
                 Layout.fillWidth: true

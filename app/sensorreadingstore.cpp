@@ -354,6 +354,85 @@ bool SensorReadingStore::deleteReadings(const QString &deviceId, const QDateTime
     return true;
 }
 
+bool SensorReadingStore::deleteSyncedReadings(const QString &deviceId, bool notOwned, int *deleted,
+                                              QString *errorMessage)
+{
+    // synced != 0: já está na nuvem (1) ou ela recusou (2); os pendentes (0)
+    // ficam até subirem. Linhas sem boot/seq nunca sobem: também saem.
+    QString sql = QStringLiteral("DELETE FROM sensor_readings "
+                                 "WHERE (synced <> 0 OR boot IS NULL OR seq IS NULL)");
+    if (!deviceId.isEmpty()) {
+        sql += QStringLiteral(" AND device_id = :device_id");
+    }
+    if (notOwned) {
+        sql += QStringLiteral(" AND device_id NOT IN (SELECT device_id FROM owned_devices)");
+    }
+    QSqlQuery query(m_database);
+    query.prepare(sql);
+    if (!deviceId.isEmpty()) {
+        query.bindValue(QStringLiteral(":device_id"), deviceId);
+    }
+    if (!query.exec()) {
+        setSqlError(QStringLiteral("Failed to delete synced readings"), query.lastError(), errorMessage);
+        return false;
+    }
+    if (deleted) {
+        *deleted = query.numRowsAffected();
+    }
+    return true;
+}
+
+bool SensorReadingStore::ownedDevices(QList<OwnedDevice> *devices, QString *errorMessage) const
+{
+    QSqlQuery query(m_database);
+    if (!query.exec(QStringLiteral("SELECT device_id, history_complete FROM owned_devices ORDER BY device_id"))) {
+        setSqlError(QStringLiteral("Failed to list the account's boards"), query.lastError(), errorMessage);
+        return false;
+    }
+    devices->clear();
+    while (query.next()) {
+        devices->append({query.value(0).toString(), query.value(1).toInt() != 0});
+    }
+    return true;
+}
+
+bool SensorReadingStore::setOwnedDevice(const QString &deviceId, bool historyComplete, QString *errorMessage)
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "INSERT INTO owned_devices (device_id, history_complete) VALUES (:device_id, :complete) "
+        "ON CONFLICT(device_id) DO UPDATE SET history_complete = excluded.history_complete"));
+    query.bindValue(QStringLiteral(":device_id"), deviceId);
+    query.bindValue(QStringLiteral(":complete"), historyComplete ? 1 : 0);
+    if (!query.exec()) {
+        setSqlError(QStringLiteral("Failed to save the account's boards"), query.lastError(), errorMessage);
+        return false;
+    }
+    return true;
+}
+
+bool SensorReadingStore::removeOwnedDevice(const QString &deviceId, QString *errorMessage)
+{
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("DELETE FROM owned_devices WHERE device_id = :device_id"));
+    query.bindValue(QStringLiteral(":device_id"), deviceId);
+    if (!query.exec()) {
+        setSqlError(QStringLiteral("Failed to save the account's boards"), query.lastError(), errorMessage);
+        return false;
+    }
+    return true;
+}
+
+bool SensorReadingStore::clearOwnedDevices(QString *errorMessage)
+{
+    QSqlQuery query(m_database);
+    if (!query.exec(QStringLiteral("DELETE FROM owned_devices"))) {
+        setSqlError(QStringLiteral("Failed to save the account's boards"), query.lastError(), errorMessage);
+        return false;
+    }
+    return true;
+}
+
 QString SensorReadingStore::syncValue(const QString &key) const
 {
     QSqlQuery query(m_database);
@@ -1048,6 +1127,18 @@ bool SensorReadingStore::createSchema(QString *errorMessage)
         )
     )SQL"))) {
         setSqlError(QStringLiteral("Failed to update SQLite schema"), outsideQuery.lastError(), errorMessage);
+        return false;
+    }
+
+    // Placas da conta (ver ownedDevices()).
+    QSqlQuery ownedQuery(m_database);
+    if (!ownedQuery.exec(QStringLiteral(R"SQL(
+        CREATE TABLE IF NOT EXISTS owned_devices (
+            device_id TEXT PRIMARY KEY,
+            history_complete INTEGER NOT NULL DEFAULT 0
+        )
+    )SQL"))) {
+        setSqlError(QStringLiteral("Failed to update SQLite schema"), ownedQuery.lastError(), errorMessage);
         return false;
     }
 
