@@ -129,7 +129,7 @@ struct SDBatchInfo {
 #define BLE_CMD_QUEUE_LEN 4
 #define WIFI_SCAN_MAX     15   // redes enviadas na resposta do scan
 #define WIFI_PROVISION_TIMEOUT_MS 20000  // prazo para conectar à rede enviada pelo app
-#define BOARD_NAME_MAX    24   // nome da placa (cabe na resposta à busca BLE)
+#define BOARD_NAME_MAX    24   // nome da placa (cabe no anúncio BLE junto com as flags)
 #define RESTART_DELAY_MS  500  // dá tempo da resposta do "restart" sair antes de reiniciar
 
 // ── Relógio ────────────────────────────────────────────────────────────────
@@ -164,6 +164,7 @@ struct SDBatchInfo {
 // ── Identificação ──────────────────────────────────────────────────────────
 String deviceId;              // MAC sem ":" (ex.: A4CF12345678), montado no setup()
 String deviceName;            // nome amigável (NVS); padrão "Colmeia-XXXX". Vai no BLE e nas leituras
+String bleAddress;            // endereço Bluetooth (ex.: A4:CF:12:34:56:7A), lido no setupBLE()
 unsigned long restartAt = 0;  // != 0: reiniciar quando millis() passar disso (pedido pelo app)
 
 // ── Objetos ────────────────────────────────────────────────────────────────
@@ -377,6 +378,8 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(
   <h2> BeeDuino</h2>
   <p>Conecte o ESP32 à sua rede WiFi.</p>
   <p style="color:#666;font-size:0.9rem;">O sensor já está gravando leituras no cartão SD mesmo sem WiFi configurado.</p>
+  <p style="color:#666;font-size:0.9rem;">Endereço Bluetooth: <b>%BLE_ADDRESS%</b><br>
+  Se o app não encontrar a placa, digite este endereço em "Conectar pelo endereço".</p>
   <form action="/save" method="POST">
     <label>Nome da rede (SSID)</label>
     <input name="ssid" type="text" placeholder="MinhaRede" required>
@@ -410,7 +413,9 @@ const char SAVED_HTML[] PROGMEM = R"rawliteral(
 void setupRoutes() {
   // Formulário principal
   server.on("/", HTTP_GET, []() {
-    server.send_P(200, "text/html", PORTAL_HTML);
+    String page = String(PORTAL_HTML);
+    page.replace("%BLE_ADDRESS%", bleAddress.length() ? bleAddress : String("indisponível"));
+    server.send(200, "text/html", page);
   });
 
   // Salva as credenciais no NVS e reinicia
@@ -945,6 +950,14 @@ void setupBLE() {
     return;
   }
 
+  // Endereço público (o MAC de fábrica, fixo): o app pode conectar direto
+  // por ele, sem a busca do Android, que em alguns celulares não acha a
+  // placa. O Android supõe endereço público ao conectar a um aparelho que
+  // não apareceu na busca.
+  NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC);
+  bleAddress = NimBLEDevice::getAddress().toString().c_str();
+  bleAddress.toUpperCase();
+
   bleCmdQueue = xQueueCreate(BLE_CMD_QUEUE_LEN, BLE_CMD_MAX_LEN);
 
   bleServer = NimBLEDevice::createServer();
@@ -972,7 +985,7 @@ void setupBLE() {
     Serial.println("[BLE] Falha ao iniciar o anúncio.");
   }
 
-  Serial.printf("[BLE] Anunciando como \"%s\"\n", deviceName.c_str());
+  Serial.printf("[BLE] Anunciando como \"%s\", endereço %s\n", deviceName.c_str(), bleAddress.c_str());
   Serial.printf("[Mem] Livre após iniciar o Bluetooth: %u bytes, maior bloco: %u bytes\n",
                 ESP.getFreeHeap(), ESP.getMaxAllocHeap());
 }
@@ -1146,6 +1159,7 @@ void sendWifiStatus() {
   doc["type"]         = "status";
   doc["deviceId"]     = deviceId;
   doc["name"]         = deviceName;
+  doc["bleAddress"]   = bleAddress;
   doc["interval"]     = recordMinutes;
   doc["wifi"]         = connected;
   doc["savedSsid"]    = savedSsid;

@@ -41,7 +41,9 @@ BoardControl::BoardControl(BleSensorClient *bleClient, QObject *parent)
     });
 
     connect(m_ble, &BleSensorClient::devicesChanged, this, &BoardControl::onBleDevicesChanged);
+    connect(m_ble, &BleSensorClient::connectionFailed, this, &BoardControl::onConnectionFailed);
     connect(m_ble, &BleSensorClient::controlMessageReceived, this, &BoardControl::onControlMessage);
+    connect(m_ble, &BleSensorClient::directAddressesChanged, this, &BoardControl::directAddressesChanged);
 }
 
 QVariantList BoardControl::devices() const
@@ -108,11 +110,54 @@ bool BoardControl::messageIsError() const
     return m_messageIsError;
 }
 
+bool BoardControl::canConnectByAddress() const
+{
+    return BleSensorClient::supportsDirectConnect();
+}
+
+QStringList BoardControl::directAddresses() const
+{
+    return m_ble->directAddresses();
+}
+
 // ── Ações vindas da interface ──────────────────────────────────────────────
 void BoardControl::searchDevices()
 {
     m_ble->scanNow();
     setMessage(QStringLiteral("Procurando placas por perto..."));
+}
+
+// Conecta direto pelo endereço, sem a busca (ver BleSensorClient).
+void BoardControl::connectByAddress(const QString &address)
+{
+    const QString key = BleSensorClient::normalizeAddress(address);
+    if (key.isEmpty()) {
+        setMessage(QStringLiteral("Endereço inválido. Ele tem 12 letras e números, "
+                                  "como A4:CF:12:34:56:7A."), true);
+        return;
+    }
+
+    if (m_ble->readyDevices().contains(key)) {
+        m_pendingAddress.clear();
+        m_ble->addDirectAddress(key);
+        selectDevice(key);
+        setMessage(QStringLiteral("Essa placa já está conectada."));
+        return;
+    }
+
+    // Antes de conectar: uma falha imediata (ex.: sem permissão) já chega aqui.
+    m_pendingAddress = key;
+    setMessage(QStringLiteral("Conectando a %1... A placa precisa estar ligada e perto do celular.").arg(key));
+    m_ble->addDirectAddress(key);
+}
+
+void BoardControl::forgetAddress(const QString &address)
+{
+    if (address == m_pendingAddress) {
+        m_pendingAddress.clear();
+        setMessage(QString());
+    }
+    m_ble->removeDirectAddress(address);
 }
 
 void BoardControl::selectDevice(const QString &key)
@@ -270,7 +315,27 @@ void BoardControl::onBleDevicesChanged()
         m_selectedKey = ready.firstKey();
     }
 
+    // A placa pedida pelo endereço chegou: já fica escolhida.
+    if (!m_pendingAddress.isEmpty() && ready.contains(m_pendingAddress)) {
+        const QString key = m_pendingAddress;
+        m_pendingAddress.clear();
+        if (!busy()) {
+            selectDevice(key);
+        }
+        setMessage(QStringLiteral("Placa conectada pelo endereço."));
+    }
+
     emit devicesChanged();
+}
+
+void BoardControl::onConnectionFailed(const QString &key)
+{
+    if (key != m_pendingAddress) {
+        return;
+    }
+    m_pendingAddress.clear();
+    setMessage(QStringLiteral("Não foi possível conectar a %1. Confira o endereço e se a placa está "
+                              "ligada e perto do celular; o app segue tentando sozinho.").arg(key), true);
 }
 
 void BoardControl::onControlMessage(const QString &key, const QJsonObject &message)
@@ -282,6 +347,7 @@ void BoardControl::onControlMessage(const QString &key, const QJsonObject &messa
         status.known     = true;
         status.deviceId  = message.value(QStringLiteral("deviceId")).toString();
         status.name      = message.value(QStringLiteral("name")).toString();
+        status.bleAddress = message.value(QStringLiteral("bleAddress")).toString();
         status.wifi      = message.value(QStringLiteral("wifi")).toBool();
         status.ssid      = message.value(QStringLiteral("ssid")).toString();
         status.ip        = message.value(QStringLiteral("ip")).toString();
@@ -415,6 +481,10 @@ QVariantMap BoardControl::deviceEntry(const QString &key, const QString &bleName
     entry.insert(QStringLiteral("name"),        status.name.isEmpty() ? bleName : status.name);
     entry.insert(QStringLiteral("statusKnown"), status.known);
     entry.insert(QStringLiteral("deviceId"),    status.deviceId);
+    // Para anotar e conectar outro celular que não ache a placa na busca.
+    entry.insert(QStringLiteral("bleAddress"),  status.bleAddress.isEmpty()
+                                                    ? BleSensorClient::normalizeAddress(key)
+                                                    : status.bleAddress);
     entry.insert(QStringLiteral("wifi"),        status.wifi);
     entry.insert(QStringLiteral("ssid"),        status.ssid);
     entry.insert(QStringLiteral("ip"),          status.ip);

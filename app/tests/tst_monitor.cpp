@@ -208,6 +208,46 @@ private slots:
         QVERIFY(monitor.backgroundStatusText().contains("guardados na placa (3)"));
     }
 
+#ifdef HAVE_QT_BLUETOOTH
+    // Endereço digitado para conectar direto, sem a busca (celulares que não acham a placa).
+    void bluetoothAddressIsNormalized()
+    {
+        const QString address = QStringLiteral("A4:CF:12:34:56:7A");
+        QCOMPARE(BleSensorClient::normalizeAddress("a4:cf:12:34:56:7a"), address);
+        QCOMPARE(BleSensorClient::normalizeAddress(" A4-CF-12-34-56-7A "), address);
+        QCOMPARE(BleSensorClient::normalizeAddress("a4cf1234567a"), address);
+        QVERIFY(BleSensorClient::normalizeAddress("A4:CF:12:34:56").isEmpty());
+        QVERIFY(BleSensorClient::normalizeAddress("A4:CF:12:34:56:7A:00").isEmpty());
+        QVERIFY(BleSensorClient::normalizeAddress("A4:CF:12:34:56:7G").isEmpty());
+        QVERIFY(BleSensorClient::normalizeAddress("00:00:00:00:00:00").isEmpty());
+        QVERIFY(BleSensorClient::normalizeAddress("").isEmpty());
+    }
+
+    void directAddressesAreRemembered()
+    {
+        const QString path = dir.filePath("direct.db");
+        const QStringList saved{QStringLiteral("A4:CF:12:34:56:7A")};
+        {
+            SensorMonitor monitor;
+            monitor.start(path);
+            BleSensorClient *ble = monitor.bleClient();
+            QCOMPARE(ble->addDirectAddress("a4cf1234567a"), saved.first());
+            QVERIFY(ble->addDirectAddress("not an address").isEmpty());
+            QCOMPARE(ble->addDirectAddress("A4:CF:12:34:56:7A"), saved.first());   // repetido
+            QCOMPARE(ble->directAddresses(), saved);
+        }
+        {
+            SensorMonitor monitor;
+            monitor.start(path);
+            QCOMPARE(monitor.bleClient()->directAddresses(), saved);
+            monitor.bleClient()->removeDirectAddress(saved.first());
+        }
+        SensorMonitor monitor;
+        monitor.start(path);
+        QVERIFY(monitor.bleClient()->directAddresses().isEmpty());
+    }
+#endif
+
     void statusTextForTheNotification()
     {
         SensorMonitor monitor;

@@ -175,6 +175,18 @@ queda de energia antes de o celular ou o Wi-Fi acertarem o relógio.
 3. Sem o app, também dá para conectar o celular ao Wi-Fi **Colmeia-Setup**:
    a página de configuração abre sozinha.
 
+Alguns celulares Android não acham a placa na busca do Bluetooth. Nesse caso,
+conecte pelo endereço Bluetooth dela, sem passar pela busca:
+
+1. Pegue o endereço (ex.: `A4:CF:12:34:56:7A`) na página do Wi-Fi
+   **Colmeia-Setup**, no Monitor Serial (linha `[BLE] Anunciando como ...`)
+   ou na lista de placas de outro celular que encontre a placa.
+2. Em qualquer ferramenta da placa no app, toque em **Não encontra a placa?
+   Conectar pelo endereço**, digite o endereço e toque em **Conectar**.
+
+O app guarda o endereço e volta a conectar sozinho a cada busca; **Esquecer**
+o remove.
+
 ## Compilar o app
 
 Requisitos: **Qt 6.11** com os kits *MinGW 64-bit* (Windows) e/ou *Android*,

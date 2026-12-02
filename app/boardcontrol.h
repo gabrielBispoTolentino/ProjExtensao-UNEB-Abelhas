@@ -3,6 +3,7 @@
 #include <QJsonObject>
 #include <QMap>
 #include <QObject>
+#include <QStringList>
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
@@ -35,6 +36,9 @@ class BoardControl : public QObject
     Q_PROPERTY(bool savingInterval READ savingInterval NOTIFY busyChanged)
     Q_PROPERTY(QString message READ message NOTIFY messageChanged)
     Q_PROPERTY(bool messageIsError READ messageIsError NOTIFY messageChanged)
+    // Conexão pelo endereço Bluetooth, para celulares que não acham a placa na busca.
+    Q_PROPERTY(bool canConnectByAddress READ canConnectByAddress CONSTANT)
+    Q_PROPERTY(QStringList directAddresses READ directAddresses NOTIFY directAddressesChanged)
 
 public:
     explicit BoardControl(BleSensorClient *bleClient, QObject *parent = nullptr);
@@ -50,8 +54,12 @@ public:
     bool savingInterval() const;
     QString message() const;
     bool messageIsError() const;
+    bool canConnectByAddress() const;
+    QStringList directAddresses() const;
 
     Q_INVOKABLE void searchDevices();
+    Q_INVOKABLE void connectByAddress(const QString &address);
+    Q_INVOKABLE void forgetAddress(const QString &address);
     Q_INVOKABLE void selectDevice(const QString &key);
     Q_INVOKABLE void clearMessage();
     Q_INVOKABLE void scanNetworks();
@@ -65,6 +73,7 @@ signals:
     void networksChanged();
     void busyChanged();
     void messageChanged();
+    void directAddressesChanged();
 
 private:
     enum class Operation { None, Scan, Wifi, Rename, Restart, Interval };
@@ -74,6 +83,7 @@ private:
         bool    known = false;
         QString deviceId;
         QString name;
+        QString bleAddress;      // vazio em firmware antigo
         bool    wifi = false;
         QString ssid;
         QString ip;
@@ -83,6 +93,7 @@ private:
     };
 
     void onBleDevicesChanged();
+    void onConnectionFailed(const QString &key);
     void onControlMessage(const QString &key, const QJsonObject &message);
     void handleNetworks(const QJsonObject &message);
     void handleWifiResult(const QString &key, const QJsonObject &message);
@@ -95,6 +106,7 @@ private:
     BleSensorClient           *m_ble;
     QMap<QString, BoardStatus> m_status;
     QString                    m_selectedKey;
+    QString                    m_pendingAddress;   // conexão pelo endereço pedida, ainda sem resposta
     QVariantList               m_networks;
     Operation                  m_operation = Operation::None;
     QString                    m_message;

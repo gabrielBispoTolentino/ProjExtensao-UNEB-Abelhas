@@ -352,18 +352,42 @@ public:
     void start() {}
 };
 
+#define BLE_HS_ADV_F_DISC_GEN   0x02
+#define BLE_HS_ADV_F_BREDR_UNSUP 0x04
+#define BLE_OWN_ADDR_PUBLIC     0
+
+struct NimBLEUUID
+{
+    explicit NimBLEUUID(const char *) {}
+};
+
+struct NimBLEAddress
+{
+    std::string toString() const { return "a4:cf:12:34:56:7a"; }
+};
+
+class NimBLEAdvertisementData
+{
+public:
+    bool setFlags(uint8_t) { return true; }
+    bool setName(const std::string &) { return true; }
+    bool addServiceUUID(const NimBLEUUID &) { return true; }
+};
+
 class NimBLEAdvertising
 {
 public:
-    void addServiceUUID(const char *) {}
     void enableScanResponse(bool) {}
-    bool setName(const char *) { return true; }
+    bool setAdvertisementData(const NimBLEAdvertisementData &) { return true; }
+    bool setScanResponseData(const NimBLEAdvertisementData &) { return true; }
 };
 
 class NimBLEDevice
 {
 public:
     static bool init(const char *) { return true; }
+    static bool setOwnAddrType(uint8_t) { return true; }
+    static NimBLEAddress getAddress() { return {}; }
     static NimBLEServer *createServer() { static NimBLEServer server; return &server; }
     static NimBLEAdvertising *getAdvertising() { static NimBLEAdvertising adv; return &adv; }
     static bool startAdvertising() { return true; }

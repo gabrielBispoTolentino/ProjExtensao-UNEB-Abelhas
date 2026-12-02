@@ -53,7 +53,7 @@ SensorMonitor::SensorMonitor(QObject *parent)
     , m_cloud(&m_store, this)
     , m_weather(&m_store, this)
 #ifdef HAVE_QT_BLUETOOTH
-    , m_bleClient(this)
+    , m_bleClient(&m_store, this)
 #endif
 {
     connect(&m_cloud, &CloudSync::readingsReceived, this, &SensorMonitor::handleCloudReadings);

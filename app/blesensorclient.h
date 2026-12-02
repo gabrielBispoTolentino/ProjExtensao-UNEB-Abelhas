@@ -7,7 +7,10 @@
 #include <QLowEnergyService>
 #include <QMap>
 #include <QObject>
+#include <QStringList>
 #include <QTimer>
+
+class SensorReadingStore;
 
 // Recebe as leituras das ESP32 por Bluetooth Low Energy.
 //
@@ -24,12 +27,17 @@
 // Ao conectar, o cliente acerta o relógio da placa ("time") e pede os
 // registros guardados no SD ("dump"); o SensorMonitor confirma cada lote
 // depois de guardá-lo (ver o despejo no firmware).
+//
+// Alguns celulares Android não veem o anúncio da ESP32 na busca. Para eles,
+// o usuário digita o endereço Bluetooth da placa (mostrado no portal do
+// hotspot dela e no Serial): o cliente conecta direto por ele, sem passar
+// pela busca, e guarda o endereço no banco para tentar de novo a cada busca.
 class BleSensorClient : public QObject
 {
     Q_OBJECT
 
 public:
-    explicit BleSensorClient(QObject *parent = nullptr);
+    explicit BleSensorClient(SensorReadingStore *store, QObject *parent = nullptr);
     ~BleSensorClient() override;
 
     // O que o Bluetooth está fazendo, para a interface.
@@ -48,12 +56,23 @@ public:
     QMap<QString, QString> readyDevices() const;
     bool sendCommand(const QString &key, const QJsonObject &command);
 
+    // Conexão direta pelo endereço (ver acima). addDirectAddress() devolve a
+    // chave da placa (o endereço normalizado) ou "" se o texto não é um
+    // endereço válido; a conexão começa na hora.
+    static bool supportsDirectConnect();   // macOS/iOS escondem o endereço
+    static QString normalizeAddress(const QString &text);
+    QString addDirectAddress(const QString &text);
+    void removeDirectAddress(const QString &address);
+    QStringList directAddresses() const { return m_directAddresses; }
+
 signals:
     void statusChanged(const QString &status);
     void rawMessageReceived(const QString &key, const QByteArray &payload);
     void controlMessageReceived(const QString &key, const QJsonObject &message);
     void devicesChanged();
     void stateChanged();          // state() ou connectedCount() mudou
+    void directAddressesChanged();
+    void connectionFailed(const QString &key);   // a conexão caiu com erro (ou nem chegou a abrir)
 
 private slots:
     void startScan();
@@ -74,6 +93,9 @@ private:
     };
 
     void requestPermissionThenScan();
+    void connectDirectAddresses();
+    void connectDirect(const QString &address);
+    void saveDirectAddresses();
     void connectToDevice(const QBluetoothDeviceInfo &info);
     void setupService(const QString &key);
     void handleNotification(const QString &key, const QByteArray &chunk);
@@ -87,8 +109,10 @@ private:
     static bool isSensorDevice(const QBluetoothDeviceInfo &info);
     static QString deviceKey(const QBluetoothDeviceInfo &info);
 
+    SensorReadingStore             *m_store;
     QBluetoothDeviceDiscoveryAgent *m_agent = nullptr;
     QMap<QString, Connection>       m_connections;
+    QStringList                     m_directAddresses;   // "AA:BB:CC:DD:EE:FF", guardados no banco
     QTimer                          m_rescanTimer;
     bool                            m_stopped = true;
     State                           m_state = State::Starting;

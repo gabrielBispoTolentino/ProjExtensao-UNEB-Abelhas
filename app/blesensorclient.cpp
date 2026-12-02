@@ -2,6 +2,8 @@
 
 #include "blesensorclient.h"
 
+#include "sensorreadingstore.h"
+
 #include <QBluetoothUuid>
 #include <QCoreApplication>
 #include <QDateTime>
@@ -30,10 +32,14 @@ constexpr int maxLineBytes    = 4096;   // proteção contra um fluxo sem '\n' (
 constexpr int minChunkBytes   = 20;     // carga ATT com o MTU padrão de 23
 constexpr int maxChunkBytes   = 180;
 
+// Endereços das placas conectadas direto, separados por vírgula (sync_state).
+constexpr auto directAddressesKey = "ble_direct_addresses";
+
 } // namespace
 
-BleSensorClient::BleSensorClient(QObject *parent)
+BleSensorClient::BleSensorClient(SensorReadingStore *store, QObject *parent)
     : QObject(parent)
+    , m_store(store)
 {
     m_rescanTimer.setSingleShot(true);
     m_rescanTimer.setInterval(rescanDelayMs);
@@ -50,6 +56,9 @@ BleSensorClient::~BleSensorClient()
 void BleSensorClient::start()
 {
     m_stopped = false;
+    m_directAddresses = m_store->syncValue(QString::fromLatin1(directAddressesKey))
+                            .split(QLatin1Char(','), Qt::SkipEmptyParts);
+    emit directAddressesChanged();
     requestPermissionThenScan();
 }
 
@@ -118,6 +127,101 @@ void BleSensorClient::pumpWrites(const QString &key)
     it->writing = true;
     it->service->writeCharacteristic(rx, it->writeQueue.takeFirst(),
                                      QLowEnergyService::WriteWithResponse);
+}
+
+// ── Conexão direta pelo endereço ───────────────────────────────────────────
+// O Android conecta a um endereço que nunca apareceu na busca supondo que
+// ele é público, como o da ESP32 (o firmware fixa o endereço público).
+bool BleSensorClient::supportsDirectConnect()
+{
+#ifdef Q_OS_DARWIN
+    return false;
+#else
+    return true;
+#endif
+}
+
+// Aceita "a4:cf:12:34:56:7a", "A4-CF-12-34-56-7A" ou "A4CF1234567A" e
+// devolve "A4:CF:12:34:56:7A" (o formato da chave das conexões); "" se não
+// é um endereço.
+QString BleSensorClient::normalizeAddress(const QString &text)
+{
+    QString hex;
+    for (const QChar c : text) {
+        if (c.isDigit() || (c.toUpper() >= QLatin1Char('A') && c.toUpper() <= QLatin1Char('F'))) {
+            hex.append(c.toUpper());
+        } else if (c != QLatin1Char(':') && c != QLatin1Char('-') && !c.isSpace()) {
+            return {};
+        }
+    }
+    if (hex.size() != 12) {
+        return {};
+    }
+
+    QStringList bytes;
+    for (int i = 0; i < 12; i += 2) {
+        bytes.append(hex.mid(i, 2));
+    }
+    const QBluetoothAddress address(bytes.join(QLatin1Char(':')));
+    return address.isNull() ? QString() : address.toString();
+}
+
+QString BleSensorClient::addDirectAddress(const QString &text)
+{
+    const QString address = normalizeAddress(text);
+    if (address.isEmpty() || !supportsDirectConnect()) {
+        return {};
+    }
+    if (!m_directAddresses.contains(address)) {
+        m_directAddresses.append(address);
+        saveDirectAddresses();
+        emit directAddressesChanged();
+    }
+    connectDirect(address);
+    return address;
+}
+
+// Para de procurar a placa pelo endereço. Uma conexão já aberta continua.
+void BleSensorClient::removeDirectAddress(const QString &address)
+{
+    if (!m_directAddresses.removeOne(address)) {
+        return;
+    }
+    saveDirectAddresses();
+    emit directAddressesChanged();
+
+    auto it = m_connections.find(address);
+    if (it != m_connections.end() && !it->linked) {
+        dropConnection(address);
+    }
+}
+
+void BleSensorClient::saveDirectAddresses()
+{
+    QString errorMessage;
+    if (!m_store->setSyncValue(QString::fromLatin1(directAddressesKey),
+                               m_directAddresses.join(QLatin1Char(',')), &errorMessage)) {
+        setStatus(QStringLiteral("BLE: could not save board addresses - %1").arg(errorMessage));
+    }
+}
+
+// A cada busca, tenta de novo as placas guardadas que não estão conectadas.
+void BleSensorClient::connectDirectAddresses()
+{
+    for (const QString &address : std::as_const(m_directAddresses)) {
+        connectDirect(address);
+    }
+}
+
+void BleSensorClient::connectDirect(const QString &address)
+{
+    if (m_stopped || m_connections.contains(address)) {
+        return;
+    }
+    // Sem o nome do anúncio: até a placa responder ao "status", aparece o endereço.
+    QBluetoothDeviceInfo info(QBluetoothAddress(address), address, 0);
+    info.setCoreConfigurations(QBluetoothDeviceInfo::LowEnergyCoreConfiguration);
+    connectToDevice(info);
 }
 
 // ── Permissões ─────────────────────────────────────────────────────────────
@@ -198,11 +302,14 @@ void BleSensorClient::startScan()
                 this, &BleSensorClient::onScanError);
     }
 
+    // As placas guardadas não dependem da busca (ver connectDirect()).
+    connectDirectAddresses();
+
     if (m_agent->isActive()) {
         return;
     }
 
-    if (m_connections.isEmpty()) {
+    if (connectedCount() == 0) {
         setStatus(QStringLiteral("BLE: scanning for sensors..."));
         setState(State::Scanning);
     }
@@ -219,7 +326,8 @@ void BleSensorClient::onDeviceDiscovered(const QBluetoothDeviceInfo &info)
 
 void BleSensorClient::onScanFinished()
 {
-    if (m_connections.isEmpty()) {
+    // Conexões diretas ainda tentando não contam como placa encontrada.
+    if (connectedCount() == 0) {
         setStatus(QStringLiteral("BLE: no sensor found. Retrying in %1s...")
                       .arg(rescanDelayMs / 1000));
         setState(State::NotFound);
@@ -272,7 +380,12 @@ void BleSensorClient::connectToDevice(const QBluetoothDeviceInfo &info)
     connection.controller = controller;
     m_connections.insert(key, connection);
 
-    connect(controller, &QLowEnergyController::connected, controller, [controller]() {
+    connect(controller, &QLowEnergyController::connected, this, [this, key, controller]() {
+        // Conexão direta: o nome que o sistema conhece, se houver, no lugar do endereço.
+        auto it = m_connections.find(key);
+        if (it != m_connections.end() && it->info.name() == key && !controller->remoteName().isEmpty()) {
+            it->info.setName(controller->remoteName());
+        }
         controller->discoverServices();
     });
     connect(controller, &QLowEnergyController::discoveryFinished, this, [this, key]() {
@@ -287,6 +400,7 @@ void BleSensorClient::connectToDevice(const QBluetoothDeviceInfo &info)
             [this, key, info, controller](QLowEnergyController::Error) {
         setStatus(QStringLiteral("BLE: %1 - %2").arg(info.name(), controller->errorString()));
         dropConnection(key);
+        emit connectionFailed(key);
         scheduleRescan();
     });
 
@@ -455,7 +569,12 @@ void BleSensorClient::updateConnectedStatus()
 
     QStringList names;
     for (const Connection &c : std::as_const(m_connections)) {
-        names.append(c.info.name());
+        if (c.linked) {
+            names.append(c.info.name());
+        }
+    }
+    if (names.isEmpty()) {
+        return;   // só conexões ainda abrindo
     }
     setStatus(QStringLiteral("BLE: connected to %1").arg(names.join(QStringLiteral(", "))));
 }

@@ -11,6 +11,7 @@
 // chamar settimeofday, como faz o comando "time" do app).
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -78,6 +79,7 @@ public:
         for (size_t p = 0; (p = s.find(from.s, p)) != std::string::npos; p += to.s.size()) s.replace(p, from.s.size(), to.s);
     }
     bool startsWith(const String &p) const { return s.rfind(p.s, 0) == 0; }
+    void toUpperCase() { for (char &c : s) c = char(std::toupper(static_cast<unsigned char>(c))); }
     bool concat(const char *t) { if (t) s += t; return true; }
     bool concat(const String &t) { s += t.s; return true; }
     void reserve(size_t n) { s.reserve(n); }
