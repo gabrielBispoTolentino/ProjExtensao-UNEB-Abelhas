@@ -12,7 +12,8 @@
 //
 // Para compilar (Arduino IDE, núcleo ESP32 3.3.x):
 //   * Partition Scheme: "Huge APP" (o programa tem ~1,4 MB);
-//   * bibliotecas: DHT sensor library, ArduinoJson e NimBLE-Arduino.
+//   * bibliotecas: DHT sensor library (Adafruit), ArduinoJson 7.x e
+//     NimBLE-Arduino 2.x (h2zero).
 //
 // Opcional: um relógio DS3231 no I2C (SDA 21, SCL 22) guarda a hora com a
 // placa desligada; sem ele, a hora vem do NTP ou do celular a cada boot.
@@ -173,10 +174,9 @@ Preferences prefs;
 NimBLEServer* bleServer = nullptr;
 NimBLECharacteristic* bleTx = nullptr;
 
-// O núcleo da ESP32 libera a memória do Bluetooth no boot se nenhuma
-// biblioteca BLE "dele" estiver em uso, e o NimBLE não avisa isso. Sem esta
-// função o NimBLEDevice::init() falharia.
-bool bleInUse() { return true; }
+// Obs.: bleInUse() (que impede o núcleo da ESP32 de liberar a memória do
+// Bluetooth no boot) já é definida pela própria biblioteca NimBLE-Arduino
+// 2.x recente; defini-la aqui de novo dá erro "multiple definition".
 
 // ── Estado ─────────────────────────────────────────────────────────────────
 bool sdReady = false;
@@ -922,6 +922,23 @@ class BleRxCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
+// Anúncio: flags + nome (cabe nos 31 bytes do pacote). O UUID do serviço
+// (18 bytes) não cabe junto e vai na resposta ao scan. Assim o nome aparece
+// até em celulares que não pedem a resposta ao scan.
+void updateAdvertisingData() {
+  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  adv->enableScanResponse(true);
+
+  NimBLEAdvertisementData advData;
+  advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+  advData.setName(deviceName.c_str());
+  adv->setAdvertisementData(advData);
+
+  NimBLEAdvertisementData scanData;
+  scanData.addServiceUUID(NimBLEUUID(BLE_SERVICE_UUID));
+  adv->setScanResponseData(scanData);
+}
+
 void setupBLE() {
   if (!NimBLEDevice::init(deviceName.c_str())) {
     Serial.println("[BLE] Falha ao iniciar o Bluetooth.");
@@ -950,12 +967,10 @@ void setupBLE() {
 
   bleServer->start();
 
-  // UUID do serviço no anúncio; o nome vai na resposta ao scan (não cabem os dois)
-  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-  adv->addServiceUUID(BLE_SERVICE_UUID);
-  adv->enableScanResponse(true);
-  adv->setName(deviceName.c_str());
-  NimBLEDevice::startAdvertising();
+  updateAdvertisingData();
+  if (!NimBLEDevice::startAdvertising()) {
+    Serial.println("[BLE] Falha ao iniciar o anúncio.");
+  }
 
   Serial.printf("[BLE] Anunciando como \"%s\"\n", deviceName.c_str());
   Serial.printf("[Mem] Livre após iniciar o Bluetooth: %u bytes, maior bloco: %u bytes\n",
@@ -1324,7 +1339,7 @@ void renameDevice(String newName) {
   // Vale na hora para as leituras; o anúncio BLE usa o nome novo na próxima
   // vez que anunciar (quando o celular desconectar ou a placa reiniciar)
   NimBLEDevice::setDeviceName(deviceName.c_str());
-  NimBLEDevice::getAdvertising()->setName(deviceName.c_str());
+  updateAdvertisingData();
   Serial.printf("[BLE] Placa renomeada para \"%s\".\n", deviceName.c_str());
 
   JsonDocument doc;
