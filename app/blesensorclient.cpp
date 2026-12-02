@@ -72,6 +72,10 @@ void BleSensorClient::stop()
     for (const QString &key : m_connections.keys()) {
         dropConnection(key);
     }
+    if (!m_nearby.isEmpty()) {
+        m_nearby.clear();
+        emit nearbyDevicesChanged();
+    }
 }
 
 // Procura agora, sem esperar a próxima busca periódica (ex.: "Procurar de novo").
@@ -218,8 +222,16 @@ void BleSensorClient::connectDirect(const QString &address)
     if (m_stopped || m_connections.contains(address)) {
         return;
     }
-    // Sem o nome do anúncio: até a placa responder ao "status", aparece o endereço.
-    QBluetoothDeviceInfo info(QBluetoothAddress(address), address, 0);
+    // Escolhido na lista de aparelhos por perto: usa o que a busca viu.
+    // Senão, sem o nome do anúncio: até a placa responder ao "status",
+    // aparece o endereço.
+    const auto seen = m_nearby.constFind(address);
+    QBluetoothDeviceInfo info = seen != m_nearby.cend()
+                                    ? seen->info
+                                    : QBluetoothDeviceInfo(QBluetoothAddress(address), address, 0);
+    if (info.name().isEmpty()) {
+        info.setName(address);
+    }
     info.setCoreConfigurations(QBluetoothDeviceInfo::LowEnergyCoreConfiguration);
     connectToDevice(info);
 }
@@ -300,6 +312,9 @@ void BleSensorClient::startScan()
                 this, &BleSensorClient::onScanFinished);
         connect(m_agent, &QBluetoothDeviceDiscoveryAgent::errorOccurred,
                 this, &BleSensorClient::onScanError);
+        // O Android avisa por aqui quando vê de novo um aparelho (sinal novo).
+        connect(m_agent, &QBluetoothDeviceDiscoveryAgent::deviceUpdated, this,
+                [this](const QBluetoothDeviceInfo &info) { rememberNearby(info); });
     }
 
     // As placas guardadas não dependem da busca (ver connectDirect()).
@@ -307,6 +322,10 @@ void BleSensorClient::startScan()
 
     if (m_agent->isActive()) {
         return;
+    }
+
+    for (Seen &seen : m_nearby) {
+        seen.thisScan = false;
     }
 
     if (connectedCount() == 0) {
@@ -318,14 +337,66 @@ void BleSensorClient::startScan()
 
 void BleSensorClient::onDeviceDiscovered(const QBluetoothDeviceInfo &info)
 {
+    rememberNearby(info);
     if (!isSensorDevice(info) || m_connections.contains(deviceKey(info))) {
         return;
     }
     connectToDevice(info);
 }
 
+// Guarda qualquer aparelho BLE na lista de "por perto". O nome pode chegar
+// numa visão e faltar na seguinte (anúncio x resposta ao scan): fica o último
+// conhecido.
+void BleSensorClient::rememberNearby(const QBluetoothDeviceInfo &info)
+{
+    if (!(info.coreConfigurations() & QBluetoothDeviceInfo::LowEnergyCoreConfiguration)) {
+        return;
+    }
+    const QString key = deviceKey(info);
+    Seen &seen = m_nearby[key];
+    const QString knownName = seen.info.name();
+    const QList<QBluetoothUuid> knownUuids = seen.info.serviceUuids();
+    seen.info = info;
+    seen.thisScan = true;
+    if (info.name().isEmpty()) {
+        seen.info.setName(knownName);
+    }
+    if (info.serviceUuids().isEmpty()) {
+        seen.info.setServiceUuids(knownUuids);
+    }
+    emit nearbyDevicesChanged();
+}
+
+QList<BleSensorClient::NearbyDevice> BleSensorClient::nearbyDevices() const
+{
+    QList<NearbyDevice> devices;
+    for (auto it = m_nearby.cbegin(); it != m_nearby.cend(); ++it) {
+        NearbyDevice device;
+        device.address = it.key();
+        device.name    = it->info.name();
+        device.rssi    = it->info.rssi();
+        device.isBoard = isSensorDevice(it->info);
+        devices.append(device);
+    }
+    return devices;
+}
+
 void BleSensorClient::onScanFinished()
 {
+    // Sai da lista quem não apareceu nesta busca inteira.
+    bool removed = false;
+    for (auto it = m_nearby.begin(); it != m_nearby.end();) {
+        if (it->thisScan) {
+            ++it;
+        } else {
+            it = m_nearby.erase(it);
+            removed = true;
+        }
+    }
+    if (removed) {
+        emit nearbyDevicesChanged();
+    }
+
     // Conexões diretas ainda tentando não contam como placa encontrada.
     if (connectedCount() == 0) {
         setStatus(QStringLiteral("BLE: no sensor found. Retrying in %1s...")
@@ -417,8 +488,15 @@ void BleSensorClient::setupService(const QString &key)
     QLowEnergyController *controller = it->controller;
     QLowEnergyService *service = controller->createServiceObject(nusServiceUuid, controller);
     if (!service) {
+        // Não é uma placa (ex.: escolhido errado na lista de aparelhos por
+        // perto): esquece o endereço para não conectar de novo a cada busca.
         setStatus(QStringLiteral("BLE: %1 has no UART service").arg(it->info.name()));
-        controller->disconnectFromDevice();
+        if (m_directAddresses.removeOne(key)) {
+            saveDirectAddresses();
+            emit directAddressesChanged();
+        }
+        dropConnection(key);
+        emit notABoard(key);
         return;
     }
     it->service = service;

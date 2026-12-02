@@ -39,6 +39,8 @@ class BoardControl : public QObject
     // Conexão pelo endereço Bluetooth, para celulares que não acham a placa na busca.
     Q_PROPERTY(bool canConnectByAddress READ canConnectByAddress CONSTANT)
     Q_PROPERTY(QStringList directAddresses READ directAddresses NOTIFY directAddressesChanged)
+    // Todos os aparelhos Bluetooth por perto, para escolher a placa na lista.
+    Q_PROPERTY(QVariantList nearbyDevices READ nearbyDevices NOTIFY nearbyDevicesChanged)
 
 public:
     explicit BoardControl(BleSensorClient *bleClient, QObject *parent = nullptr);
@@ -56,6 +58,7 @@ public:
     bool messageIsError() const;
     bool canConnectByAddress() const;
     QStringList directAddresses() const;
+    QVariantList nearbyDevices() const;
 
     Q_INVOKABLE void searchDevices();
     Q_INVOKABLE void connectByAddress(const QString &address);
@@ -74,6 +77,7 @@ signals:
     void busyChanged();
     void messageChanged();
     void directAddressesChanged();
+    void nearbyDevicesChanged();
 
 private:
     enum class Operation { None, Scan, Wifi, Rename, Restart, Interval };
@@ -94,6 +98,7 @@ private:
 
     void onBleDevicesChanged();
     void onConnectionFailed(const QString &key);
+    void onNotABoard(const QString &key);
     void onControlMessage(const QString &key, const QJsonObject &message);
     void handleNetworks(const QJsonObject &message);
     void handleWifiResult(const QString &key, const QJsonObject &message);
@@ -112,4 +117,5 @@ private:
     QString                    m_message;
     bool                       m_messageIsError = false;
     QTimer                     m_timeout;
+    QTimer                     m_nearbyThrottle;   // junta as muitas atualizações da busca
 };

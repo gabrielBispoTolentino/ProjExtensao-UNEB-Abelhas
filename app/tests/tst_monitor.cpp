@@ -7,6 +7,10 @@
 #include "sensormonitor.h"
 #include "testutil.h"
 
+#ifdef HAVE_QT_BLUETOOTH
+#include "boardcontrol.h"
+#endif
+
 #include <QJsonObject>
 #include <QSqlDatabase>
 #include <QSqlQuery>
@@ -245,6 +249,52 @@ private slots:
         SensorMonitor monitor;
         monitor.start(path);
         QVERIFY(monitor.bleClient()->directAddresses().isEmpty());
+    }
+
+    // Lista de aparelhos por perto (para escolher a placa quando ela não é
+    // reconhecida): a busca é simulada chamando os slots do cliente.
+    void nearbyDevicesAreListed()
+    {
+        SensorMonitor monitor;
+        monitor.start(dir.filePath("nearby.db"));
+        BleSensorClient *ble = monitor.bleClient();
+        BoardControl control(ble);
+
+        const auto discover = [ble](const QString &address, const QString &name, qint16 rssi) {
+            QBluetoothDeviceInfo info(QBluetoothAddress(address), name, 0);
+            info.setCoreConfigurations(QBluetoothDeviceInfo::LowEnergyCoreConfiguration);
+            info.setRssi(rssi);
+            QVERIFY(QMetaObject::invokeMethod(ble, "onDeviceDiscovered", Q_ARG(QBluetoothDeviceInfo, info)));
+        };
+        const auto addresses = [&control]() {
+            QStringList list;
+            for (const QVariant &entry : control.nearbyDevices())
+                list.append(entry.toMap().value("address").toString());
+            return list;
+        };
+
+        discover("11:00:00:00:00:04", "Relógio", -85);
+        discover("11:00:00:00:00:02", "", -45);
+        discover("11:00:00:00:00:01", "Fone", -50);
+        discover("11:00:00:00:00:03", "Colmeia-ABCD", -90);
+        discover("11:00:00:00:00:01", "", -52);   // visto de novo sem o nome: fica o anterior
+
+        // Placa primeiro; depois sinal forte antes de fraco; com nome antes de sem nome.
+        QCOMPARE(addresses(), (QStringList{"11:00:00:00:00:03", "11:00:00:00:00:01",
+                                           "11:00:00:00:00:02", "11:00:00:00:00:04"}));
+        const QVariantMap board = control.nearbyDevices().at(0).toMap();
+        QVERIFY(board.value("isBoard").toBool());
+        QCOMPARE(board.value("signal").toInt(), 1);   // fraco
+        const QVariantMap phone = control.nearbyDevices().at(1).toMap();
+        QCOMPARE(phone.value("name").toString(), QStringLiteral("Fone"));
+        QCOMPARE(phone.value("signal").toInt(), 3);   // forte
+        QVERIFY(!phone.value("isBoard").toBool());
+
+        // Nova busca em que só o fone aparece: os outros saem ao fim dela.
+        QVERIFY(QMetaObject::invokeMethod(ble, "startScan"));
+        discover("11:00:00:00:00:01", "Fone", -50);
+        QVERIFY(QMetaObject::invokeMethod(ble, "onScanFinished"));
+        QCOMPARE(addresses(), QStringList{"11:00:00:00:00:01"});
     }
 #endif
 

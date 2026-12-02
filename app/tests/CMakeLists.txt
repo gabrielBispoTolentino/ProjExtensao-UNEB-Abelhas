@@ -52,7 +52,8 @@ target_include_directories(beeduino_core PUBLIC ${APP_DIR} ${CMAKE_CURRENT_SOURC
 target_compile_definitions(beeduino_core PUBLIC APP_VERSION="1.4.0")
 target_link_libraries(beeduino_core PUBLIC Qt6::Gui Qt6::Network Qt6::Sql)
 if (TARGET Qt6::Bluetooth)
-    target_sources(beeduino_core PRIVATE ${APP_DIR}/blesensorclient.cpp ${APP_DIR}/blesensorclient.h)
+    target_sources(beeduino_core PRIVATE ${APP_DIR}/blesensorclient.cpp ${APP_DIR}/blesensorclient.h
+                                         ${APP_DIR}/boardcontrol.cpp ${APP_DIR}/boardcontrol.h)
     target_compile_definitions(beeduino_core PUBLIC HAVE_QT_BLUETOOTH)
     target_link_libraries(beeduino_core PUBLIC Qt6::Bluetooth)
 endif()

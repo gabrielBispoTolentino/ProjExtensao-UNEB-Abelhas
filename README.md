@@ -235,17 +235,22 @@ queda de energia antes de o celular ou o Wi-Fi acertarem o relógio.
 3. Sem o app, também dá para conectar o celular ao Wi-Fi **Colmeia-Setup**:
    a página de configuração abre sozinha.
 
-Alguns celulares Android não acham a placa na busca do Bluetooth. Nesse caso,
-conecte pelo endereço Bluetooth dela, sem passar pela busca:
+Alguns celulares Android não reconhecem a placa na busca do Bluetooth. Nesse
+caso, escolha-a na lista de aparelhos:
 
-1. Pegue o endereço (ex.: `A4:CF:12:34:56:7A`) na página do Wi-Fi
-   **Colmeia-Setup**, no Monitor Serial (linha `[BLE] Anunciando como ...`)
-   ou na lista de placas de outro celular que encontre a placa.
-2. Em qualquer ferramenta da placa no app, toque em **Não encontra a placa?
-   Conectar pelo endereço**, digite o endereço e toque em **Conectar**.
+1. Em qualquer ferramenta da placa no app, toque em **Não encontra a placa?
+   Ver aparelhos Bluetooth por perto**. Aparecem todos os aparelhos que o
+   celular vê, com o endereço e a força do sinal.
+2. Toque na placa: o nome é `Colmeia-...` ou o que você deu a ela. Se ela
+   aparecer **sem nome**, fique ao lado dela e escolha a de sinal forte. Se o
+   aparelho escolhido não for uma placa, o app avisa e o esquece.
 
-O app guarda o endereço e volta a conectar sozinho a cada busca; **Esquecer**
-o remove.
+Também dá para digitar o endereço (ex.: `A4:CF:12:34:56:7A`), logo abaixo da
+lista. Ele aparece na página do Wi-Fi **Colmeia-Setup** e no Monitor Serial
+(linha `[BLE] Anunciando como ...`).
+
+O app guarda a placa escolhida e volta a conectar sozinho a cada busca;
+**Esquecer** a remove.
 
 ## Compilar o app
 

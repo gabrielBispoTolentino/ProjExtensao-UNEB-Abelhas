@@ -114,13 +114,13 @@ private slots:
         QCOMPARE(checkedState(updater), QStringLiteral("idle"));
     }
 
-    void releaseWithoutThisPlatformsFile()
+    // Ex.: uma versão publicada só com o APK não aparece para quem usa Windows.
+    void releaseWithoutThisPlatformsFileIsIgnored()
     {
-        reply = release(QStringLiteral("v9.9.9"), false, false, {QStringLiteral("BeeDuino-9.9.9-linux.tar.gz")});
+        reply = release(QStringLiteral("v9.9.9"), false, false, {QStringLiteral("BeeDuino-9.9.9-android.apk")});
         AppUpdater updater;
-        QCOMPARE(checkedState(updater), QStringLiteral("available"));
-        QVERIFY(!updater.canInstall());   // o botão abre a página
-        QCOMPARE(updater.bytesTotal(), qint64(0));
+        QCOMPARE(checkedState(updater), QStringLiteral("idle"));
+        QVERIFY(updater.latestVersion().isEmpty());
     }
 
     void serverProblemsAreSilent_data()

@@ -6,6 +6,8 @@
 
 #include <QJsonArray>
 
+#include <algorithm>
+
 namespace {
 
 // Tempos limite das respostas. A placa responde entre outras tarefas: a
@@ -23,9 +25,23 @@ constexpr int rescanAfterRestartMs = 8000;
 
 constexpr int maxNameBytes = 24;  // mesmo limite do firmware (cabe na resposta de busca BLE)
 
+// O Android avisa cada anúncio visto, várias vezes por segundo com muitos
+// aparelhos por perto: a lista na tela muda no máximo uma vez por segundo.
+constexpr int nearbyRefreshMs = 1000;
+
 QJsonObject command(const QString &name)
 {
     return QJsonObject{{QStringLiteral("cmd"), name}};
+}
+
+// Sinal em faixas, para a tela e para ordenar a lista sem que ela fique
+// pulando a cada variação de poucos dBm. 3 = forte (perto) ... 0 = desconhecido.
+int signalBand(int rssi)
+{
+    if (rssi == 0)   return 0;
+    if (rssi >= -65) return 3;
+    if (rssi >= -80) return 2;
+    return 1;
 }
 
 } // namespace
@@ -44,6 +60,18 @@ BoardControl::BoardControl(BleSensorClient *bleClient, QObject *parent)
     connect(m_ble, &BleSensorClient::connectionFailed, this, &BoardControl::onConnectionFailed);
     connect(m_ble, &BleSensorClient::controlMessageReceived, this, &BoardControl::onControlMessage);
     connect(m_ble, &BleSensorClient::directAddressesChanged, this, &BoardControl::directAddressesChanged);
+    connect(m_ble, &BleSensorClient::notABoard, this, &BoardControl::onNotABoard);
+
+    m_nearbyThrottle.setSingleShot(true);
+    m_nearbyThrottle.setInterval(nearbyRefreshMs);
+    connect(&m_nearbyThrottle, &QTimer::timeout, this, &BoardControl::nearbyDevicesChanged);
+    const auto refreshNearby = [this]() {
+        if (!m_nearbyThrottle.isActive()) {
+            m_nearbyThrottle.start();
+        }
+    };
+    connect(m_ble, &BleSensorClient::nearbyDevicesChanged, this, refreshNearby);
+    connect(m_ble, &BleSensorClient::devicesChanged, this, refreshNearby);   // "conectada" na lista
 }
 
 QVariantList BoardControl::devices() const
@@ -118,6 +146,38 @@ bool BoardControl::canConnectByAddress() const
 QStringList BoardControl::directAddresses() const
 {
     return m_ble->directAddresses();
+}
+
+// Placas reconhecidas primeiro, depois do sinal mais forte (mais perto) ao
+// mais fraco; dentro da mesma faixa, aparelhos com nome antes, em ordem
+// alfabética, para a lista não reordenar à toa.
+QVariantList BoardControl::nearbyDevices() const
+{
+    QList<BleSensorClient::NearbyDevice> devices = m_ble->nearbyDevices();
+    std::sort(devices.begin(), devices.end(),
+              [](const BleSensorClient::NearbyDevice &a, const BleSensorClient::NearbyDevice &b) {
+        if (a.isBoard != b.isBoard)
+            return a.isBoard;
+        if (signalBand(a.rssi) != signalBand(b.rssi))
+            return signalBand(a.rssi) > signalBand(b.rssi);
+        if (a.name.isEmpty() != b.name.isEmpty())
+            return !a.name.isEmpty();
+        const int byName = a.name.compare(b.name, Qt::CaseInsensitive);
+        return byName != 0 ? byName < 0 : a.address < b.address;
+    });
+
+    const QMap<QString, QString> ready = m_ble->readyDevices();
+    QVariantList list;
+    for (const BleSensorClient::NearbyDevice &device : std::as_const(devices)) {
+        QVariantMap entry;
+        entry.insert(QStringLiteral("address"),   device.address);
+        entry.insert(QStringLiteral("name"),      device.name);
+        entry.insert(QStringLiteral("signal"),    signalBand(device.rssi));
+        entry.insert(QStringLiteral("isBoard"),   device.isBoard);
+        entry.insert(QStringLiteral("connected"), ready.contains(device.address));
+        list.append(entry);
+    }
+    return list;
 }
 
 // ── Ações vindas da interface ──────────────────────────────────────────────
@@ -336,6 +396,18 @@ void BoardControl::onConnectionFailed(const QString &key)
     m_pendingAddress.clear();
     setMessage(QStringLiteral("Não foi possível conectar a %1. Confira o endereço e se a placa está "
                               "ligada e perto do celular; o app segue tentando sozinho.").arg(key), true);
+}
+
+// O aparelho escolhido conectou, mas não é uma placa (o endereço já foi esquecido).
+void BoardControl::onNotABoard(const QString &key)
+{
+    if (key != m_pendingAddress) {
+        return;
+    }
+    m_pendingAddress.clear();
+    setMessage(QStringLiteral("%1 não é uma placa BeeDuino. Escolha outro aparelho da lista; "
+                              "a placa costuma ser o de sinal mais forte quando você está ao lado dela.")
+                   .arg(key), true);
 }
 
 void BoardControl::onControlMessage(const QString &key, const QJsonObject &message)

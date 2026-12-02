@@ -28,10 +28,13 @@ class SensorReadingStore;
 // registros guardados no SD ("dump"); o SensorMonitor confirma cada lote
 // depois de guardá-lo (ver o despejo no firmware).
 //
-// Alguns celulares Android não veem o anúncio da ESP32 na busca. Para eles,
-// o usuário digita o endereço Bluetooth da placa (mostrado no portal do
-// hotspot dela e no Serial): o cliente conecta direto por ele, sem passar
-// pela busca, e guarda o endereço no banco para tentar de novo a cada busca.
+// Alguns celulares Android não reconhecem a ESP32 na busca: o UUID do serviço
+// vai na resposta ao scan, que eles não pedem, e uma placa renomeada não tem
+// mais o prefixo "Colmeia-". Para eles, o cliente lista todos os aparelhos
+// BLE por perto (nearbyDevices()) e o usuário escolhe a placa, ou digita o
+// endereço dela (mostrado no portal do hotspot e no Serial). O cliente
+// conecta direto pelo endereço e o guarda no banco para tentar de novo a cada
+// busca.
 class BleSensorClient : public QObject
 {
     Q_OBJECT
@@ -65,6 +68,16 @@ public:
     void removeDirectAddress(const QString &address);
     QStringList directAddresses() const { return m_directAddresses; }
 
+    // Todos os aparelhos BLE vistos na busca, placas ou não. Um aparelho que
+    // some de uma busca inteira sai da lista.
+    struct NearbyDevice {
+        QString address;        // a chave da conexão
+        QString name;           // vazio se o aparelho não anuncia nome
+        int     rssi = 0;       // dBm (0: desconhecido)
+        bool    isBoard = false;   // reconhecido como placa pelo anúncio
+    };
+    QList<NearbyDevice> nearbyDevices() const;
+
 signals:
     void statusChanged(const QString &status);
     void rawMessageReceived(const QString &key, const QByteArray &payload);
@@ -73,6 +86,8 @@ signals:
     void stateChanged();          // state() ou connectedCount() mudou
     void directAddressesChanged();
     void connectionFailed(const QString &key);   // a conexão caiu com erro (ou nem chegou a abrir)
+    void notABoard(const QString &key);          // conectou, mas o aparelho não tem o serviço da placa
+    void nearbyDevicesChanged();
 
 private slots:
     void startScan();
@@ -92,7 +107,13 @@ private:
         bool                  writing    = false;  // uma escrita no RX por vez
     };
 
+    struct Seen {
+        QBluetoothDeviceInfo info;
+        bool                 thisScan = true;   // visto na busca em andamento
+    };
+
     void requestPermissionThenScan();
+    void rememberNearby(const QBluetoothDeviceInfo &info);
     void connectDirectAddresses();
     void connectDirect(const QString &address);
     void saveDirectAddresses();
@@ -113,6 +134,7 @@ private:
     QBluetoothDeviceDiscoveryAgent *m_agent = nullptr;
     QMap<QString, Connection>       m_connections;
     QStringList                     m_directAddresses;   // "AA:BB:CC:DD:EE:FF", guardados no banco
+    QMap<QString, Seen>             m_nearby;            // aparelhos BLE por perto, pela chave
     QTimer                          m_rescanTimer;
     bool                            m_stopped = true;
     State                           m_state = State::Starting;

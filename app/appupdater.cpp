@@ -164,6 +164,24 @@ void AppUpdater::onCheckFinished(QNetworkReply *reply)
         return;
     }
 
+    const QString suffix = assetSuffix();
+    QJsonObject asset;
+    const QJsonArray assets = release.value(QStringLiteral("assets")).toArray();
+    for (const QJsonValue &value : assets) {
+        if (!suffix.isEmpty() && value.toObject().value(QStringLiteral("name")).toString()
+                                     .endsWith(suffix, Qt::CaseInsensitive)) {
+            asset = value.toObject();
+            break;
+        }
+    }
+    // Versão publicada só para a outra plataforma (ex.: só o APK): não há o
+    // que instalar aqui, então nem oferece. Sem sufixo (outros sistemas), a
+    // versão é oferecida e o botão abre a página.
+    if (!suffix.isEmpty() && asset.isEmpty()) {
+        setState(QStringLiteral("idle"));
+        return;
+    }
+
     m_latestVersion = latest.toString();
     m_releaseNotes = releaseSummary(release.value(QStringLiteral("body")).toString());
     m_releaseUrl = QUrl(release.value(QStringLiteral("html_url")).toString());
@@ -173,14 +191,8 @@ void AppUpdater::onCheckFinished(QNetworkReply *reply)
     m_assetSha256.clear();
     m_downloaded = false;
 
-    const QString suffix = assetSuffix();
-    const QJsonArray assets = release.value(QStringLiteral("assets")).toArray();
-    for (const QJsonValue &value : assets) {
-        const QJsonObject asset = value.toObject();
+    if (!asset.isEmpty()) {
         const QString name = asset.value(QStringLiteral("name")).toString();
-        if (suffix.isEmpty() || !name.endsWith(suffix, Qt::CaseInsensitive)) {
-            continue;
-        }
         m_assetName = QFileInfo(name).fileName();   // sem pastas vindas do servidor
         m_assetUrl = QUrl(asset.value(QStringLiteral("browser_download_url")).toString());
         m_assetSize = asset.value(QStringLiteral("size")).toInteger();
@@ -189,7 +201,6 @@ void AppUpdater::onCheckFinished(QNetworkReply *reply)
         if (digest.startsWith(QStringLiteral("sha256:"))) {
             m_assetSha256 = QByteArray::fromHex(digest.mid(7).toLatin1());
         }
-        break;
     }
     m_canInstall = m_assetUrl.isValid() && !m_assetName.isEmpty() && appFolderInstallable();
     setState(QStringLiteral("available"));
