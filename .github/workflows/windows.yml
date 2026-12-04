@@ -1,0 +1,34 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.12.0'
+          host: windows
+          target: desktop
+          arch: win64_mingw
+          modules: qtconnectivity
+          tools: 'tools_mingw1310,qt.tools.win64_mingw1310'
+
+      - name: Compilar e empacotar
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:IQTA_TOOLS\mingw1310_64\bin;$env:PATH"
+          cmake -S app -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python app/tools/package_windows.py build/appBeeDuino.exe 1.8.1 saida
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BeeDuino-windows
+          path: saida/BeeDuino-1.8.1-windows.zip
