@@ -11,6 +11,7 @@ jobs:
 
       - uses: jurplel/install-qt-action@v4
         with:
+          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@4c759852b1108cc801d8e24979136b895b5155d4'
           version: '6.12.0'
           host: windows
           target: desktop
